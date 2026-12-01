@@ -4,7 +4,7 @@ Review Git changes through MCP and approve GitHub pull requests from measured CI
 
 ## Install
 
-Run `uv sync --locked` in this checkout. Use `uv run --locked check-this --help` to list commands. To install the CLI outside this checkout, build with `uv build` and install the generated wheel. Builds use Python 3.15. The minimum runtime is Python 3.14, the system Python on Ubuntu 26.04 LTS. The stdio server supports MCP revision `2026-07-28`. GitHub operations use `gh-axi` and its authenticated `gh` dependency. The release commands target github.com.
+Run `uv sync --locked` in this checkout. Use `uv run --locked check-this --help` to list commands. To install the CLI outside this checkout, build with `uv build` and install the generated wheel. Builds use Python 3.15. The minimum runtime is Python 3.14, the system Python on Ubuntu 26.04 LTS. The stdio server supports MCP revision `2026-07-28`. The review tools need Git 2.40 or newer, and the server stops at startup with an older Git. GitHub operations use `gh-axi` and its authenticated `gh` dependency. The release commands target github.com.
 
 ## Production integration
 
@@ -35,7 +35,7 @@ Add this entry to a stdio MCP client. Replace both paths with absolute paths. Th
 }
 ```
 
-To enable `gate_pr` and `approve_pr`, append `"--policy", "/absolute/path/to/trusted-policy.json"` to the launch arguments. The operator selects the repository and thresholds at startup. MCP callers supply the PR number.
+To enable `gate_pr` and `approve_pr`, append `"--policy", "/absolute/path/to/trusted-policy.json"` to the launch arguments. The operator selects the repository and thresholds at startup. MCP callers supply the PR number. They can also supply `expected_merge` and `expected_run_url` to require an exact tested merge commit and CI run.
 
 Ask the host to **review my current branch against main with check-this**. For clients that expose MCP prompts, select `code_review`, enter the target, and supply the intended behavior if known.
 
@@ -52,10 +52,10 @@ Ask the host to **review my current branch against main with check-this**. For c
 
 1. Open the change and retain its snapshot ID. Local commit comparisons also return the exact base and head commit IDs.
 2. Call `review_files` to enumerate the snapshot. Call `review_read` on each relevant section. Follow each tool's `next_offset` until it returns null.
-3. Use `review_search` to find a changed symbol's callers and tests in a local commit. Use `review_source` at that same commit to inspect the contract. For PRs and supplied patches, use a matching local revision or the host's provider tools for surrounding source.
+3. Use `review_search` to find a changed symbol's callers and tests in a local commit. It returns path, line, and text records, and it lists matching binary files in `binary_files`. Use `review_source` at that same commit to inspect the contract. For PRs and supplied patches, use a matching local revision or the host's provider tools for surrounding source.
 4. Report introduced defects with the trigger, effect, and changed line. State which behavior or files the evidence did not cover.
 
-Each process retains the four most recently opened distinct snapshots. A snapshot can contain up to 8 MiB of UTF-8 text. When Git output contains bytes that are not valid UTF-8, the tool shows each byte as `\xNN` and returns `invalid_utf8: true`. Reopen an evicted snapshot to read it again. A Git binary diff supplies metadata only. The review tools ignore `.gitattributes` from the reviewed change, so Git detects binary files from their content. Plain unified diffs without Git file headers appear as a single section. The MCP host receives each page it requests.
+Each process retains the four most recently opened distinct snapshots. A snapshot can contain up to 8 MiB of UTF-8 text. When Git output contains bytes that are not valid UTF-8, the tool shows each byte as `\xNN` and returns `invalid_utf8: true`. Reopen an evicted snapshot to read it again. A Git binary diff supplies metadata only. The review tools ignore `.gitattributes` from the reviewed change, so Git detects binary files from their content. A NUL byte makes Git treat a text file as binary. `review_files` marks such sections with `binary: true`, and `review_source` returns their text with each NUL byte shown as `\x00`. Plain unified diffs without Git file headers appear as a single section. The MCP host receives each page it requests.
 
 ## Verify
 

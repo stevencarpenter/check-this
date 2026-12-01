@@ -17,32 +17,33 @@ from .github import GitHub, _number, _repository, _sha
 
 REPORT_LIMIT = 32 * 1024 * 1024
 INTEGER_LIMIT = 2**53 - 1
+MAX_XML_DEPTH = 64
+MAX_XML_ELEMENTS = 2_000_000
 
 
 # Each JUnit result element, with the testcase status values producers write for it.
+# GoogleTest writes disabled tests as status="notrun" result="suppressed" with no result element.
 # CTest writes status="fail" with <failure>, "notrun" with <skipped>, and "disabled" with no result element.
 _OUTCOMES = {
     "passed": {"run", "passed"},
     "failure": {"run", "failure", "fail", "failed"},
     "error": {"run", "error"},
     "skipped": {"run", "skipped", "notrun", "disabled"},
-    "disabled": {"disabled"},
+    "disabled": {"disabled", "notrun"},
 }
 _TOTALS = {"failure": "failures", "error": "errors", "skipped": "skipped", "disabled": "disabled"}
 
 
-class _Prolog(Exception):
-    """Ends the declaration scan at the root element."""
-
-
 def _without_doctype(data: bytes, doctype_root: str | None) -> bytes:
-    """Return the report without its DTD declaration.
+    """Return the report without its DTD declaration, after bounding its depth and element count.
 
     Accept only an external declaration for doctype_root, which expat never fetches. ElementTree then
     parses the report as if it had no DTD and rejects every undeclared entity reference.
+    The scan covers the whole document so that the limits apply before ElementTree builds a tree.
     """
     scanner = expat.ParserCreate()
     span = []
+    depth = elements = 0
 
     def doctype(name: str, _system: str | None, _public: str | None, internal_subset: int) -> None:
         if name != doctype_root or internal_subset:
@@ -53,19 +54,30 @@ def _without_doctype(data: bytes, doctype_root: str | None) -> bytes:
             raise ValueError("Encode a CI report that declares a DTD as UTF-8.")
         span.append(start)
 
-    def root(_name: str, _attributes: dict) -> None:
-        span.append(scanner.CurrentByteIndex)
-        raise _Prolog
+    def start(_name: str, _attributes: dict) -> None:
+        nonlocal depth, elements
+        if not elements:
+            span.append(scanner.CurrentByteIndex)
+        depth += 1
+        elements += 1
+        if depth > MAX_XML_DEPTH:
+            raise ValueError(f"CI reports cannot nest XML elements deeper than {MAX_XML_DEPTH} levels.")
+        if elements > MAX_XML_ELEMENTS:
+            raise ValueError(f"CI reports cannot contain more than {MAX_XML_ELEMENTS} XML elements.")
+
+    def end(_name: str) -> None:
+        nonlocal depth
+        depth -= 1
 
     scanner.StartDoctypeDeclHandler = doctype
-    scanner.StartElementHandler = root
+    scanner.StartElementHandler = start
+    scanner.EndElementHandler = end
     try:
         scanner.Parse(data, True)
-    except _Prolog:
-        if len(span) == 2:
-            return data[:span[0]] + data[span[1]:]
     except expat.ExpatError:
-        pass  # ElementTree reports the parse error with the report path.
+        return data  # ElementTree reports the parse error with the report path.
+    if len(span) == 2:
+        return data[:span[0]] + data[span[1]:]
     return data
 
 
@@ -123,20 +135,24 @@ def _junit(node: ET.Element, depth: int = 0) -> dict[str, int]:
             if outcomes:
                 outcome = outcomes[0]
             else:
-                outcome = "disabled" if status == "disabled" else "passed"
+                suppressed = status == "notrun" and child.get("result") == "suppressed"
+                outcome = "disabled" if status == "disabled" or suppressed else "passed"
             if status is not None and status not in _OUTCOMES[outcome]:
                 raise ValueError("Unsupported or conflicting JUnit testcase status.")
             result = child.get("result")
-            if result not in {None, "completed", outcome}:
+            if result not in {None, "completed", outcome} and not (outcome == "disabled" and result == "suppressed"):
                 raise ValueError("Unsupported or conflicting JUnit testcase result.")
             counts["tests"] += 1
             if outcome != "passed":
                 counts[_TOTALS[outcome]] += 1
         elif child.tag not in {"properties", "system-err", "system-out"}:
             raise ValueError("Unsupported JUnit suite element.")
-    for key, observed in counts.items():
-        if key in node.attrib and _uint(node, key) != observed:
+    # The disabled attribute is not compared. Some producers count disabled tests in skipped.
+    for key in ("tests", "failures", "errors"):
+        if key in node.attrib and _uint(node, key) != counts[key]:
             raise ValueError(f"JUnit suite {key} count disagrees with testcase results.")
+    if "skipped" in node.attrib and _uint(node, "skipped") not in {counts["skipped"], counts["skipped"] + counts["disabled"]}:
+        raise ValueError("JUnit suite skipped count disagrees with testcase results.")
     return counts
 
 

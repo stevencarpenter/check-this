@@ -4,8 +4,10 @@ import hashlib
 import json
 import os
 import re
+import select
 import subprocess
 import tempfile
+import time
 from collections import OrderedDict
 from dataclasses import dataclass
 from functools import wraps
@@ -21,6 +23,8 @@ from pydantic import Field
 
 LIMIT = 8 * 1024 * 1024
 PAGE = 16000
+GIT_MINIMUM = (2, 40)  # --attr-source
+TIMEOUT = 60
 Kind = Literal["commit", "branch", "range", "staged", "unstaged"]
 Index = Annotated[int, Field(ge=0)]
 LOCAL = ToolAnnotations(read_only_hint=True, destructive_hint=False, open_world_hint=False)
@@ -35,6 +39,8 @@ at the returned base and head to inspect their contracts. If host tools are avai
 matching revision. Check changed behavior, error paths, boundary values, compatibility,
 authorization, and whether tests distinguish the new behavior from the old behavior.
 When a result has invalid_utf8 true, \\xNN marks a byte that is not valid UTF-8.
+Git treats a file with a NUL byte as binary, even when the rest is text. For each section with
+binary true and each path in binary_files, read the file with review_source, which shows NUL as \\x00.
 Report introduced defects with a concrete trigger, impact, path and line, and a minimal
 fix. Rank by impact. Separate verified findings from questions. State which files,
 binary contents, dependencies, or runtime behavior you could not verify. If there are
@@ -50,27 +56,53 @@ def decode(data: bytes) -> tuple[str, bool]:
 
 
 def output(repo: Path, *args: str, limit: int = LIMIT, empty_on_no_match: bool = False) -> bytes:
+    """Run a command and return its stdout. Stop the command as soon as stdout exceeds limit bytes."""
     env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0",
            "GH_PROMPT_DISABLED": "1", "NO_COLOR": "1"}
-    with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+    with tempfile.TemporaryFile() as err:
         try:
-            p = subprocess.run(args, cwd=repo, stdin=subprocess.DEVNULL, stdout=out,
-                               stderr=err, env=env, timeout=60)
+            p = subprocess.Popen(args, cwd=repo, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                 stderr=err, env=env)
         except FileNotFoundError as exc:
             raise ValueError(f"Check the repository directory and installation of {args[0]}.") from exc
-        except subprocess.TimeoutExpired as exc:
-            raise ValueError(f"{args[0]} exceeded the 60 second limit.") from exc
-        if empty_on_no_match and p.returncode == 1 and not err.tell():
+        chunks: list[bytes] = []
+        size = 0
+        deadline = time.monotonic() + TIMEOUT
+        pipe = p.stdout
+        if pipe is None:
+            raise ValueError(f"{args[0]} has no output pipe.")
+        try:
+            stdout = pipe.fileno()
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise ValueError(f"{args[0]} exceeded the {TIMEOUT} second limit.")
+                if not select.select([stdout], [], [], remaining)[0]:
+                    continue
+                chunk = os.read(stdout, 1 << 16)
+                if not chunk:
+                    break
+                size += len(chunk)
+                if size > limit:
+                    raise ValueError("Output exceeds the size limit. Supply a smaller patch with review_patch.")
+                chunks.append(chunk)
+            try:
+                returncode = p.wait(timeout=max(deadline - time.monotonic(), 0.1))
+            except subprocess.TimeoutExpired as exc:
+                raise ValueError(f"{args[0]} exceeded the {TIMEOUT} second limit.") from exc
+        finally:
+            if p.poll() is None:
+                p.kill()
+                p.wait()
+            pipe.close()
+        data = b"".join(chunks)
+        if empty_on_no_match and returncode == 1 and not err.tell():
             return b""
-        if p.returncode:
+        if returncode:
             err.seek(0)
-            out.seek(0)
-            detail = err.read(2048) or out.read(2048)
-            raise ValueError(f"{args[0]} failed ({p.returncode}): {detail.decode(errors='replace').strip()}")
-        if out.tell() > limit:
-            raise ValueError("Output exceeds the size limit. Supply a smaller patch with review_patch.")
-        out.seek(0)
-        return out.read()
+            detail = err.read(2048) or data[:2048]
+            raise ValueError(f"{args[0]} failed ({returncode}): {detail.decode(errors='replace').strip()}")
+        return data
 
 
 def run(repo: Path, *args: str, limit: int = LIMIT, empty_on_no_match: bool = False) -> str:
@@ -87,6 +119,14 @@ def untrusted_git(repo: Path) -> list[str]:
     return ["git", f"--attr-source={empty_tree}"]
 
 
+def require_git(repo: Path) -> None:
+    """Fail at startup when Git cannot ignore attributes from the reviewed change."""
+    found = run(repo, "git", "--version").strip()
+    match = re.match(r"git version (\d+)\.(\d+)", found)
+    if not match or (int(match[1]), int(match[2])) < GIT_MINIMUM:
+        raise ValueError(f"check-this needs Git {GIT_MINIMUM[0]}.{GIT_MINIMUM[1]} or newer. Found: {found[:80]}")
+
+
 def commit(repo: Path, ref: str) -> str:
     if not ref:
         raise ValueError("Supply a nonempty Git revision.")
@@ -96,10 +136,11 @@ def commit(repo: Path, ref: str) -> str:
 @dataclass
 class Snapshot:
     patch: str
-    sections: list[tuple[str, int, int]]
+    sections: list[tuple[str, int, int, bool]]  # header, start, end, binary
 
 
 def server(repo: Path, policy_path: Path | None = None) -> MCPServer:
+    require_git(repo)
     mcp = MCPServer("check-this", version=version("check-this"), instructions=GUIDE)
     snapshots: OrderedDict[str, Snapshot] = OrderedDict()
     snapshot_lock = Lock()
@@ -127,11 +168,15 @@ def server(repo: Path, policy_path: Path | None = None) -> MCPServer:
                 if patch and (not starts or starts[0][1] > 0):
                     starts.insert(0, ("Patch", 0))
                 ends = [pos for _, pos in starts[1:]] + [len(patch)]
-                snapshots[key] = Snapshot(patch, [(name, pos, end) for (name, pos), end in zip(starts, ends)])
+                binary = re.compile(r"^(?:Binary files .* differ|GIT binary patch)$", re.MULTILINE)
+                snapshots[key] = Snapshot(patch, [(name, pos, end, bool(binary.search(patch, pos, end)))
+                                                  for (name, pos), end in zip(starts, ends)])
             snapshots.move_to_end(key)
             if len(snapshots) > 4:
                 snapshots.popitem(last=False)
-            return {"snapshot": key, "sections": len(snapshots[key].sections), "characters": len(patch)}
+            sections = snapshots[key].sections
+            return {"snapshot": key, "sections": len(sections), "characters": len(patch),
+                    "binary_sections": sum(binary for *_, binary in sections)}
 
     def lookup(key: str) -> Snapshot:
         with snapshot_lock:
@@ -158,9 +203,12 @@ def server(repo: Path, policy_path: Path | None = None) -> MCPServer:
         else:
             right = commit(repo, head if head is not None else "HEAD")
             if kind == "commit":
-                header = run(repo, "git", "cat-file", "commit", right).partition("\n\n")[0]
-                parent = re.search(r"^parent ([0-9a-f]+)$", header, re.MULTILINE)
-                left = parent[1] if parent else None
+                # Use Git's own parent list. A raw header scan accepts parent lines after committer,
+                # which Git ignores, and lets a crafted root commit choose its comparison base.
+                ids = run(repo, "git", "rev-list", "--no-walk", "--parents", "-1", right).split()
+                if not ids or ids[0] != right:
+                    raise ValueError("git rev-list returned a different commit.")
+                left = ids[1] if len(ids) > 1 else None
             else:
                 if not base:
                     raise ValueError("Supply base for a branch or range review.")
@@ -197,7 +245,8 @@ def server(repo: Path, policy_path: Path | None = None) -> MCPServer:
         """List up to 50 section indexes and diff headers. Follow next_offset until null."""
         sections = lookup(snapshot).sections
         end = min(offset + 50, len(sections))
-        return {"files": [{"section": i, "header": sections[i][0]} for i in range(offset, end)],
+        return {"files": [{"section": i, "header": sections[i][0], "binary": sections[i][3]}
+                          for i in range(offset, end)],
                 "next_offset": end if end < len(sections) else None}
 
     @tool(LOCAL)
@@ -206,7 +255,7 @@ def server(repo: Path, policy_path: Path | None = None) -> MCPServer:
         snap = lookup(snapshot)
         if section >= len(snap.sections):
             raise ValueError("Unknown section. Use review_files for valid indexes.")
-        name, start, stop = snap.sections[section]
+        name, start, stop, _ = snap.sections[section]
         size = stop - start
         end = min(offset + PAGE, size)
         return {"header": name, "text": snap.patch[start + offset:start + end],
@@ -218,6 +267,7 @@ def server(repo: Path, policy_path: Path | None = None) -> MCPServer:
         """Find a literal in tracked text at a local commit. Returns path, line, and text records.
         Each path is the verbatim repository-relative path that review_source accepts.
         Continue at next_offset (a match index). Use a returned commit ID to pin later calls.
+        binary_files lists files that match but that Git treats as binary. Read them with review_source.
         """
         if "\n" in literal or "\x00" in literal:
             raise ValueError("Supply a single-line search string.")
@@ -235,26 +285,45 @@ def server(repo: Path, policy_path: Path | None = None) -> MCPServer:
             if matches and (len(matches) == 200 or size + len(path) + len(text) > PAGE):
                 break
             name, bad_name = decode(path.removeprefix(prefix))
-            line, bad_line = decode(text[:1000])
-            match = {"path": name, "line": int(number), "text": line}
-            if len(text) > 1000:
+            # Decode before the cut so that the cut cannot split a UTF-8 character.
+            line, bad_line = decode(text)
+            match = {"path": name, "line": int(number), "text": line[:1000]}
+            if len(line) > 1000:
                 match["truncated"] = True
             matches.append(match)
             escaped = escaped or bad_name or bad_line
             size += len(path) + min(len(text), 1000)
             end += 1
-        return {"revision": sha, "matches": matches,
-                "next_offset": end if end < len(records) else None, "invalid_utf8": escaped}
+        # -I omits binary files. List the matching ones so that a NUL byte cannot hide a match.
+        listed = output(repo, *untrusted_git(repo), "grep", "-z", "-l", "--no-textconv", "--full-name", "-F",
+                        "-e", literal, sha, "--", ":/", empty_on_no_match=True)
+        text_paths = {path for path, _, _ in records}
+        binary = sorted(path for path in listed.split(b"\0") if path and path not in text_paths)
+        if not all(path.startswith(prefix) for path in binary):
+            raise ValueError("git grep returned output in an unexpected format.")
+        binary_files = []
+        for path in binary[:200]:
+            name, bad_name = decode(path.removeprefix(prefix))
+            binary_files.append(name)
+            escaped = escaped or bad_name
+        result = {"revision": sha, "matches": matches, "binary_files": binary_files,
+                  "next_offset": end if end < len(records) else None, "invalid_utf8": escaped}
+        if len(binary) > 200:
+            result["binary_files_truncated"] = True
+        return result
 
     @tool(LOCAL)
     def review_source(revision: str, path: str, start_line: Annotated[int, Field(ge=1)] = 1) -> dict[str, Any]:
-        """Read a local committed blob by repository-relative path, starting at a 1-based line."""
+        """Read a local committed blob by repository-relative path, starting at a 1-based line.
+        A blob with a NUL byte returns binary true, and each NUL byte appears as \\x00.
+        """
         sha = commit(repo, revision)
         if not path or any(p in ("", ".", "..") for p in path.split("/")):
             raise ValueError("Supply a repository-relative file path.")
         blob, escaped = decode(output(repo, "git", "cat-file", "blob", f"{sha}:{path}"))
-        if "\x00" in blob:
-            raise ValueError("Binary blob. Text review is unavailable.")
+        binary = "\x00" in blob
+        if binary:
+            blob = blob.replace("\x00", "\\x00")
         lines = blob.split("\n")
         if lines[-1] == "":
             lines.pop()
@@ -270,7 +339,8 @@ def server(repo: Path, policy_path: Path | None = None) -> MCPServer:
         text = "\n".join(selected)
         next_line = start_line + len(selected)
         return {"revision": sha, "start_line": start_line, "text": text,
-                "next_line": next_line if next_line <= len(lines) else None, "invalid_utf8": escaped}
+                "next_line": next_line if next_line <= len(lines) else None, "invalid_utf8": escaped,
+                "binary": binary}
 
     @mcp.prompt()
     def code_review(target: str, intent: str = "") -> str:

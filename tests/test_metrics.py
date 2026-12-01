@@ -5,6 +5,7 @@ import io
 import json
 import subprocess
 import tempfile
+import tracemalloc
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -73,7 +74,9 @@ class MetricsTests(unittest.TestCase):
             '<testsuite><testcase name="retry"><flakyFailure/></testcase></testsuite>',
             '<testsuite><testcase name="x" status="notrun"/></testsuite>',
             '<testsuite><testcase name="x" status="disabled"><failure/></testcase></testsuite>',
-            '<testsuite disabled="0"><testcase name="x" status="disabled"/></testsuite>',
+            '<testsuite skipped="3" disabled="1"><testcase name="a"/><testcase name="x" status="disabled"/></testsuite>',
+            '<testsuite><testcase name="x" status="notrun" result="suppressed"><failure/></testcase></testsuite>',
+            '<testsuite><testcase name="x" result="suppressed"/></testsuite>',
             '<testsuites/>', "<invalid", '<!DOCTYPE testsuite><testsuite/>',
             '<!DOCTYPE testsuite SYSTEM "junit.dtd"><testsuite><testcase name="x"/></testsuite>',
         ):
@@ -81,6 +84,62 @@ class MetricsTests(unittest.TestCase):
                 self.junit.write_text(invalid)
                 with self.assertRaises(ValueError):
                     metrics.collect(self.junit, self.cover)
+
+    def test_googletest_suppressed_test_is_disabled(self):
+        self.junit.write_text('<testsuite tests="2" failures="0" disabled="1" skipped="0" errors="0">'
+                              '<testcase name="a" status="run" result="completed"/>'
+                              '<testcase name="b" status="notrun" result="suppressed"/></testsuite>')
+        self.assertEqual(metrics.collect(self.junit, self.cover), {
+            "tests_passed": 1, "tests_failed": 0, "tests_skipped": 1, "line_coverage_bp": 6666,
+        })
+
+    def test_skipped_attribute_may_include_disabled_tests(self):
+        for attribute, accepted in (("1", True), ("0", True), ("2", True), ("3", False)):
+            with self.subTest(skipped=attribute):
+                self.junit.write_text(f'<testsuite tests="3" skipped="{attribute}" disabled="1">'
+                                      '<testcase name="a"/><testcase name="b" status="disabled"/>'
+                                      '<testcase name="c"><skipped/></testcase></testsuite>'
+                                      if attribute in {"2", "3"} else
+                                      f'<testsuite tests="2" skipped="{attribute}" disabled="1">'
+                                      '<testcase name="a"/><testcase name="b" status="disabled"/></testsuite>')
+                if accepted:
+                    self.assertEqual(metrics.collect(self.junit, self.cover)["tests_skipped"],
+                                     2 if attribute in {"2", "3"} else 1)
+                else:
+                    with self.assertRaisesRegex(ValueError, "skipped count"):
+                        metrics.collect(self.junit, self.cover)
+
+    def test_disabled_attribute_is_not_compared(self):
+        self.junit.write_text('<testsuite tests="1" disabled="5"><testcase name="a"/></testsuite>')
+        self.assertEqual(metrics.collect(self.junit, self.cover)["tests_passed"], 1)
+
+    def test_deeply_nested_report_is_rejected(self):
+        depth = metrics.MAX_XML_DEPTH + 1
+        self.junit.write_text("<a>" * depth + "</a>" * depth)
+        with self.assertRaisesRegex(ValueError, "deeper than 64"):
+            metrics.collect(self.junit, self.cover)
+
+    def test_element_count_limit_is_enforced(self):
+        self.junit.write_text('<testsuite tests="3"><testcase name="a"/><testcase name="b"/><testcase name="c"/></testsuite>')
+        with patch.object(metrics, "MAX_XML_ELEMENTS", 3):
+            with self.assertRaisesRegex(ValueError, "more than 3 XML elements"):
+                metrics.collect(self.junit, self.cover)
+        with patch.object(metrics, "MAX_XML_ELEMENTS", 4):
+            self.assertEqual(metrics._report(self.junit.read_bytes(), self.junit).tag, "testsuite")
+
+    def test_nested_report_is_rejected_before_a_tree_is_built(self):
+        data = b"<a>" * 7_000_000
+        self.assertGreater(len(data), 20_000_000)
+        self.junit.write_bytes(data)
+        tracemalloc.start()
+        try:
+            with self.assertRaisesRegex(ValueError, "deeper than 64"):
+                metrics.collect(self.junit, self.cover)
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        # Reading the file costs about its size. ElementTree would need several hundred bytes per element.
+        self.assertLess(peak, len(data) * 3)
 
     def test_cobertura_inconsistencies(self):
         original = self.cover.read_text()
