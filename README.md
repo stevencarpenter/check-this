@@ -55,7 +55,7 @@ Ask the host to **review my current branch against main with check-this**. For c
 3. Use `review_search` to find a changed symbol's callers and tests in a local commit. Use `review_source` at that same commit to inspect the contract. For PRs and supplied patches, use a matching local revision or the host's provider tools for surrounding source.
 4. Report introduced defects with the trigger, effect, and changed line. State which behavior or files the evidence did not cover.
 
-Each process retains the four most recently opened distinct snapshots. A snapshot can contain up to 8 MiB of UTF-8 text. Reopen an evicted snapshot to read it again. A Git binary diff supplies metadata only. Plain unified diffs without Git file headers appear as a single section. The MCP host receives each page it requests.
+Each process retains the four most recently opened distinct snapshots. A snapshot can contain up to 8 MiB of UTF-8 text. When Git output contains bytes that are not valid UTF-8, the tool shows each byte as `\xNN` and returns `invalid_utf8: true`. Reopen an evicted snapshot to read it again. A Git binary diff supplies metadata only. The review tools ignore `.gitattributes` from the reviewed change, so Git detects binary files from their content. Plain unified diffs without Git file headers appear as a single section. The MCP host receives each page it requests.
 
 ## Verify
 

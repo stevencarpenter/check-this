@@ -62,6 +62,25 @@ class GitHubTests(unittest.TestCase):
             with self.subTest(wrong=wrong), self.assertRaises(ValueError):
                 self.github.runs(REPOSITORY, HEAD, name)
 
+    def test_runs_filters_by_app_id_and_rejects_other_apps(self):
+        check = dict(id=10, app_id=7, head_sha=HEAD, name="tests", status="completed",
+                     conclusion="success", completed_at="2026-01-01T00:00:00Z", summary="ok",
+                     html_url="https://github.com")
+        self.run.return_value = encoded(dict(total_count=1, runs=[check]))
+        self.assertEqual(self.github.runs(REPOSITORY, HEAD, "tests", 7), [check])
+        self.assertIn("app_id=7", self.run.call_args.args[3])
+        self.github.runs(REPOSITORY, HEAD, "tests")
+        self.assertNotIn("app_id", self.run.call_args.args[3])
+        self.run.return_value = encoded(dict(total_count=1, runs=[check | {"app_id": 8}]))
+        with self.assertRaisesRegex(ValueError, "different App"):
+            self.github.runs(REPOSITORY, HEAD, "tests", 7)
+
+    def test_runs_rejects_invalid_app_id_before_invocation(self):
+        for app_id in [True, 0, -1, "7"]:
+            with self.subTest(app_id=app_id), self.assertRaises(ValueError):
+                self.github.runs(REPOSITORY, HEAD, "tests", app_id)
+        self.run.assert_not_called()
+
     def test_check_list_must_be_complete(self):
         for value in [dict(total_count=101, runs=[]), {}, None]:
             self.run.return_value = encoded(value)
@@ -90,6 +109,64 @@ class GitHubTests(unittest.TestCase):
         self.run.return_value = encoded({"data": {"repository": None}})
         with self.assertRaisesRegex(ValueError, "incomplete review state"):
             self.github.already_approved(REPOSITORY, 1, HEAD, BODY)
+
+    def test_idempotency_query_passes_exact_graphql_variables(self):
+        self.run.return_value = encoded({"data": {"repository": {"pullRequest": {"viewerLatestReview": None}}}})
+        self.github.already_approved(REPOSITORY, 12, HEAD, BODY)
+        args = self.run.call_args.args
+        self.assertEqual(args[1:6], ("gh-axi", "api", "POST", "graphql", "--raw-field"))
+        pairs = [(args[i], args[i + 1]) for i in range(len(args) - 1) if args[i] in ("--raw-field", "--field")]
+        self.assertIn(("--raw-field", "owner=org"), pairs)
+        self.assertIn(("--raw-field", "repo=repo"), pairs)
+        self.assertIn(("--field", "number=12"), pairs)
+        self.assertEqual(sum(key == "--raw-field" and value.startswith("owner=") for key, value in pairs), 1)
+        self.assertEqual(sum(key == "--raw-field" and value.startswith("repo=") for key, value in pairs), 1)
+        self.assertEqual(sum(key == "--field" for key, _ in pairs), 1)
+
+    def test_pull_rejects_invalid_fields_and_accepts_null_mergeable(self):
+        valid = dict(repository=REPOSITORY, number=12, branch="main", head=HEAD, base=BASE,
+                     state="open", draft=False, merged=False, mergeable=True, merge_commit=None)
+        invalid = [dict(merge_commit="nope"), dict(merge_commit="d" * 39), dict(draft="false"),
+                   dict(draft=0), dict(merged="false"), dict(merged=None), dict(state="merged"),
+                   dict(state=None), dict(mergeable="true"), dict(mergeable=1), dict(branch=""),
+                   dict(branch=None), dict(head="HEAD"), dict(head="a" * 41), dict(base="g" * 40),
+                   dict(base=None)]
+        for change in invalid:
+            self.run.return_value = encoded(valid | change)
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                self.github.pull(REPOSITORY, 12)
+        for change in [dict(), dict(mergeable=None), dict(state="closed", merged=True)]:
+            self.run.return_value = encoded(valid | change)
+            with self.subTest(change=change):
+                self.assertEqual(self.github.pull(REPOSITORY, 12), valid | change)
+        missing = {key: value for key, value in valid.items() if key != "branch"}
+        self.run.return_value = encoded(missing)
+        with self.assertRaisesRegex(ValueError, "target branch"):
+            self.github.pull(REPOSITORY, 12)
+
+    def test_sha256_object_ids_are_accepted(self):
+        head, base, merge, tree = "c" * 64, "d" * 64, "e" * 64, "f" * 64
+        data = dict(repository=REPOSITORY, number=3, branch="main", head=head, base=base,
+                    state="open", draft=False, merged=False, mergeable=None, merge_commit=merge)
+        self.run.return_value = encoded(data)
+        self.assertEqual(self.github.pull(REPOSITORY, 3), data)
+        self.run.return_value = encoded({"sha": head, "tree": tree})
+        self.assertEqual(self.github.tree(REPOSITORY, head), tree)
+        self.assertEqual(self.run.call_args.args[3], f"/repos/org/repo/git/commits/{head}")
+        check = dict(id=10, app_id=7, head_sha=head, name="tests", status="completed",
+                     conclusion="success", completed_at="2026-01-01T00:00:00Z", summary="ok",
+                     html_url="https://github.com")
+        self.run.return_value = encoded(dict(total_count=1, runs=[check]))
+        self.assertEqual(self.github.runs(REPOSITORY, head, "tests", 7), [check])
+        self.assertIn(f"/commits/{head}/check-runs?", self.run.call_args.args[3])
+        self.run.reset_mock()
+        self.run.side_effect = None
+        self.github.approve(REPOSITORY, 3, head, BODY)
+        self.assertEqual(self.run.call_args.args[self.run.call_args.args.index("--match-head-commit") + 1], head)
+        status = {"state": "success", "context": "check-this/release", "description": "Passed"}
+        self.run.return_value = encoded(status)
+        self.github.gate_status(REPOSITORY, head, "success", "Passed")
+        self.assertEqual(self.run.call_args.args[4], f"/repos/org/repo/statuses/{head}")
 
     def test_approval_pins_commit_and_keeps_exact_body(self):
         files = []

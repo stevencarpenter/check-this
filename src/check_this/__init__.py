@@ -34,13 +34,22 @@ For local commits, use review_search to find unchanged callers and tests. Use re
 at the returned base and head to inspect their contracts. If host tools are available, trace callers there at the
 matching revision. Check changed behavior, error paths, boundary values, compatibility,
 authorization, and whether tests distinguish the new behavior from the old behavior.
+When a result has invalid_utf8 true, \\xNN marks a byte that is not valid UTF-8.
 Report introduced defects with a concrete trigger, impact, path and line, and a minimal
 fix. Rank by impact. Separate verified findings from questions. State which files,
 binary contents, dependencies, or runtime behavior you could not verify. If there are
 no supported findings, say so and describe the review coverage."""
 
 
-def run(repo: Path, *args: str, limit: int = LIMIT, empty_on_no_match: bool = False) -> str:
+def decode(data: bytes) -> tuple[str, bool]:
+    """Decode UTF-8 output. Escape each invalid byte as \\xNN and report whether any byte was escaped."""
+    try:
+        return data.decode("utf-8"), False
+    except UnicodeDecodeError:
+        return data.decode("utf-8", errors="backslashreplace"), True
+
+
+def output(repo: Path, *args: str, limit: int = LIMIT, empty_on_no_match: bool = False) -> bytes:
     env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0",
            "GH_PROMPT_DISABLED": "1", "NO_COLOR": "1"}
     with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
@@ -52,7 +61,7 @@ def run(repo: Path, *args: str, limit: int = LIMIT, empty_on_no_match: bool = Fa
         except subprocess.TimeoutExpired as exc:
             raise ValueError(f"{args[0]} exceeded the 60 second limit.") from exc
         if empty_on_no_match and p.returncode == 1 and not err.tell():
-            return ""
+            return b""
         if p.returncode:
             err.seek(0)
             out.seek(0)
@@ -61,7 +70,21 @@ def run(repo: Path, *args: str, limit: int = LIMIT, empty_on_no_match: bool = Fa
         if out.tell() > limit:
             raise ValueError("Output exceeds the size limit. Supply a smaller patch with review_patch.")
         out.seek(0)
-        return out.read().decode("utf-8", errors="replace")
+        return out.read()
+
+
+def run(repo: Path, *args: str, limit: int = LIMIT, empty_on_no_match: bool = False) -> str:
+    return decode(output(repo, *args, limit=limit, empty_on_no_match=empty_on_no_match))[0]
+
+
+def untrusted_git(repo: Path) -> list[str]:
+    """Return a git command that ignores attributes from the reviewed tree, index, and worktree.
+
+    A reviewed change can add .gitattributes with -diff or binary to hide text from diffs and grep.
+    Git then detects binary content from the bytes alone.
+    """
+    empty_tree = run(repo, "git", "hash-object", "-t", "tree", "--stdin").strip()
+    return ["git", f"--attr-source={empty_tree}"]
 
 
 def commit(repo: Path, ref: str) -> str:
@@ -126,7 +149,7 @@ def server(repo: Path, policy_path: Path | None = None) -> MCPServer:
         if base is not None and kind not in ("branch", "range"):
             raise ValueError("Only branch and range accept base.")
         left = right = None
-        options = ["--no-color", "--no-ext-diff", "--no-textconv", "--find-renames",
+        options = ["--no-color", "--no-ext-diff", "--no-textconv", "--no-relative", "--find-renames",
                    "--src-prefix=a/", "--dst-prefix=b/", "--submodule=short", "--ignore-submodules=none"]
         if kind in ("staged", "unstaged"):
             if head is not None:
@@ -148,7 +171,8 @@ def server(repo: Path, policy_path: Path | None = None) -> MCPServer:
                 args = ["diff", *options, left, right, "--"]
             else:
                 args = ["diff-tree", "--root", "--no-commit-id", "-r", "-p", *options, right, "--"]
-        return {**save(run(repo, "git", *args)), "kind": kind, "base": left, "head": right}
+        patch, escaped = decode(output(repo, *untrusted_git(repo), *args))
+        return {**save(patch), "kind": kind, "base": left, "head": right, "invalid_utf8": escaped}
 
     @tool(REMOTE)
     def review_pr(repository: str, number: Annotated[int, Field(gt=0)]) -> dict[str, Any]:
@@ -192,17 +216,25 @@ def server(repo: Path, policy_path: Path | None = None) -> MCPServer:
     def review_search(revision: str, literal: Annotated[str, Field(min_length=1, max_length=500)],
                       offset: Index = 0) -> dict[str, Any]:
         """Find a literal in tracked text at a local commit. Returns path:line:text matches.
+        Paths are verbatim repository-relative paths that review_source accepts.
         Continue at next_offset (characters). Use a returned commit ID to pin later calls.
         """
         if "\n" in literal or "\x00" in literal:
             raise ValueError("Supply a single-line search string.")
         sha = commit(repo, revision)
-        output = run(repo, "git", "grep", "--no-color", "--full-name", "-n", "-I", "-F",
-                     "-e", literal, sha, "--", ":/", empty_on_no_match=True)
-        matches = "\n".join(line.removeprefix(sha + ":") for line in output.split("\n"))
+        found = output(repo, *untrusted_git(repo), "grep", "-z", "--no-column", "--no-textconv", "--no-color", "--full-name", "-n", "-I", "-F",
+                       "-e", literal, sha, "--", ":/", empty_on_no_match=True)
+        # -z prints "<sha>:<path>\0<line>\0<text>\n" with the path unquoted.
+        prefix = sha.encode() + b":"
+        records = re.findall(rb"([^\0]*)\0([0-9]+)\0([^\n]*)\n", found)
+        if b"".join(b"%s\0%s\0%s\n" % r for r in records) != found or not all(
+                path.startswith(prefix) for path, _, _ in records):
+            raise ValueError("git grep returned output in an unexpected format.")
+        matches, escaped = decode(b"".join(b"%s:%s:%s\n" % (path.removeprefix(prefix), number, text)
+                                           for path, number, text in records))
         end = min(offset + PAGE, len(matches))
         return {"revision": sha, "matches": matches[offset:end],
-                "next_offset": end if end < len(matches) else None}
+                "next_offset": end if end < len(matches) else None, "invalid_utf8": escaped}
 
     @tool(LOCAL)
     def review_source(revision: str, path: str, start_line: Annotated[int, Field(ge=1)] = 1) -> dict[str, Any]:
@@ -210,7 +242,7 @@ def server(repo: Path, policy_path: Path | None = None) -> MCPServer:
         sha = commit(repo, revision)
         if not path or any(p in ("", ".", "..") for p in path.split("/")):
             raise ValueError("Supply a repository-relative file path.")
-        blob = run(repo, "git", "cat-file", "blob", f"{sha}:{path}")
+        blob, escaped = decode(output(repo, "git", "cat-file", "blob", f"{sha}:{path}"))
         if "\x00" in blob:
             raise ValueError("Binary blob. Text review is unavailable.")
         lines = blob.split("\n")
@@ -228,7 +260,7 @@ def server(repo: Path, policy_path: Path | None = None) -> MCPServer:
         text = "\n".join(selected)
         next_line = start_line + len(selected)
         return {"revision": sha, "start_line": start_line, "text": text,
-                "next_line": next_line if next_line <= len(lines) else None}
+                "next_line": next_line if next_line <= len(lines) else None, "invalid_utf8": escaped}
 
     @mcp.prompt()
     def code_review(target: str, intent: str = "") -> str:

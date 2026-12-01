@@ -14,6 +14,8 @@ SHA = re.compile(r"^(?:[0-9a-f]{64}|[0-9a-f]{40})$")
 Commit = Annotated[str, Field(pattern=SHA.pattern)]
 Metric = Annotated[str, Field(pattern=r"^[a-z][a-z0-9_]{0,63}$")]
 Count = Annotated[int, Field(ge=0, le=2**53 - 1)]
+# Allowed disagreement between the CI runner, GitHub, and gate host clocks.
+CLOCK_SKEW_SECONDS = 120
 
 
 def strict_json(raw: str) -> dict:
@@ -47,6 +49,7 @@ class Policy(StrictModel):
     app_id: int = Field(gt=0)
     check_name: str = Field(min_length=1, max_length=100)
     max_age_minutes: int = Field(gt=0)
+    max_release_age_minutes: int | None = Field(default=None, gt=0)
     rules: dict[Metric, Rule] = Field(min_length=1, max_length=64)
 
     @field_validator("app_id")
@@ -71,7 +74,8 @@ class Policy(StrictModel):
         return cls.model_validate(strict_json(path.read_text(encoding="utf-8")))
 
     def digest(self) -> str:
-        canonical = json.dumps(self.model_dump(), sort_keys=True, separators=(",", ":"))
+        # Omit unset optional fields so that existing policies keep their digest.
+        canonical = json.dumps(self.model_dump(exclude_none=True), sort_keys=True, separators=(",", ":"))
         return hashlib.sha256(canonical.encode()).hexdigest()
 
 
@@ -149,7 +153,7 @@ def evaluate(api, policy: Policy, number: int, expected_merge: str | None = None
     if problems:
         return report
 
-    runs = api.runs(policy.repository, pr["head"], policy.check_name)
+    runs = api.runs(policy.repository, pr["head"], policy.check_name, policy.app_id)
     trusted = [r for r in runs if r["name"] == policy.check_name and r["app_id"] == policy.app_id]
     if len(trusted) != 1:
         problems.append(f"Expected one current check from app {policy.app_id}. Found {len(trusted)}.")
@@ -169,13 +173,19 @@ def evaluate(api, policy: Policy, number: int, expected_merge: str | None = None
         now = datetime.now(timezone.utc)
         if completed.utcoffset() is None or measured.utcoffset() is None:
             raise ValueError("Timezone missing.")
-        # GitHub reports completion to whole seconds. Compare their shared precision.
+        max_age = policy.max_age_minutes
+        if release_commit is not None and policy.max_release_age_minutes is not None:
+            max_age = policy.max_release_age_minutes
         age_seconds = (now - measured).total_seconds()
-        if measured.replace(microsecond=0) > completed or completed > now or not 0 <= age_seconds <= policy.max_age_minutes * 60:
-            problems.append("Test run expired or measurement timestamps are inconsistent.")
+        if (measured - completed).total_seconds() > CLOCK_SKEW_SECONDS:
+            problems.append("The measurement time is later than the check completion time.")
+        elif (completed - now).total_seconds() > CLOCK_SKEW_SECONDS or age_seconds < -CLOCK_SKEW_SECONDS:
+            problems.append(f"Evidence timestamps are more than {CLOCK_SKEW_SECONDS} seconds in the future.")
+        elif age_seconds > max_age * 60:
+            problems.append(f"Test run expired. The limit is {max_age} minutes.")
         report["evidence"]["measurement"] = evidence.model_dump()
-    except (TypeError, ValueError) as exc:
-        problems.append(f"Invalid measurement envelope or timestamp: {str(exc)[:400]}")
+    except (TypeError, ValueError, RecursionError) as exc:
+        problems.append(f"Invalid measurement envelope or timestamp: {str(exc)[:400] or type(exc).__name__}")
         return report
     target_matches = (evidence.repository.casefold(), evidence.number, evidence.head) == (
         policy.repository.casefold(), number, pr["head"]
@@ -241,7 +251,7 @@ def enforce(api, policy: Policy, number: int, expected_merge: str) -> dict:
     api.gate_status(policy.repository, expected_merge, "pending", "Evaluating release measurements")
     try:
         result = evaluate(api, policy, number, expected_merge)
-    except (ValueError, OSError):
+    except (ValueError, OSError, RecursionError):
         api.gate_status(policy.repository, expected_merge, "error", "Release evidence could not be verified")
         raise
     passed = result["decision"] == "pass"

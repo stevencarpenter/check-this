@@ -9,6 +9,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from urllib.parse import urlsplit
 from xml.etree import ElementTree as ET
+from xml.parsers import expat
 
 from . import run
 from .gate import strict_json
@@ -18,9 +19,54 @@ REPORT_LIMIT = 32 * 1024 * 1024
 INTEGER_LIMIT = 2**53 - 1
 
 
-class _ReportTree(ET.TreeBuilder):
-    def doctype(self, name: str, pubid: str | None, system: str | None) -> None:
-        raise ValueError("CI reports must omit XML DTDs.")
+# Each JUnit result element, with the testcase status values producers write for it.
+# CTest writes status="fail" with <failure>, "notrun" with <skipped>, and "disabled" with no result element.
+_OUTCOMES = {
+    "passed": {"run", "passed"},
+    "failure": {"run", "failure", "fail", "failed"},
+    "error": {"run", "error"},
+    "skipped": {"run", "skipped", "notrun", "disabled"},
+    "disabled": {"disabled"},
+}
+_TOTALS = {"failure": "failures", "error": "errors", "skipped": "skipped", "disabled": "disabled"}
+
+
+class _Prolog(Exception):
+    """Ends the declaration scan at the root element."""
+
+
+def _without_doctype(data: bytes, doctype_root: str | None) -> bytes:
+    """Return the report without its DTD declaration.
+
+    Accept only an external declaration for doctype_root, which expat never fetches. ElementTree then
+    parses the report as if it had no DTD and rejects every undeclared entity reference.
+    """
+    scanner = expat.ParserCreate()
+    span = []
+
+    def doctype(name: str, _system: str | None, _public: str | None, internal_subset: int) -> None:
+        if name != doctype_root or internal_subset:
+            raise ValueError("CI reports must omit XML DTDs and internal DTD subsets.")
+        # Expat reports the index after the external ID. Strip from the declaration's start.
+        start = data.rfind(b"<!DOCTYPE", 0, scanner.CurrentByteIndex)
+        if start < 0:
+            raise ValueError("Encode a CI report that declares a DTD as UTF-8.")
+        span.append(start)
+
+    def root(_name: str, _attributes: dict) -> None:
+        span.append(scanner.CurrentByteIndex)
+        raise _Prolog
+
+    scanner.StartDoctypeDeclHandler = doctype
+    scanner.StartElementHandler = root
+    try:
+        scanner.Parse(data, True)
+    except _Prolog:
+        if len(span) == 2:
+            return data[:span[0]] + data[span[1]:]
+    except expat.ExpatError:
+        pass  # ElementTree reports the parse error with the report path.
+    return data
 
 
 def _read(path: Path, limit: int) -> bytes:
@@ -33,9 +79,9 @@ def _read(path: Path, limit: int) -> bytes:
     return data
 
 
-def _report(data: bytes, path: Path) -> ET.Element:
+def _report(data: bytes, path: Path, doctype_root: str | None = None) -> ET.Element:
     try:
-        return ET.fromstring(data, parser=ET.XMLParser(target=_ReportTree()))
+        return ET.fromstring(_without_doctype(data, doctype_root))
     except ET.ParseError as exc:
         raise ValueError(f"Invalid XML in {path}.") from exc
 
@@ -50,12 +96,13 @@ def _uint(node: ET.Element, attribute: str) -> int:
 def _junit(node: ET.Element, depth: int = 0) -> dict[str, int]:
     if node.tag not in {"testsuite", "testsuites"} or depth > 32:
         raise ValueError("Unsupported JUnit suite structure.")
-    counts = {"tests": 0, "failures": 0, "errors": 0, "skipped": 0}
+    counts = {"tests": 0, "failures": 0, "errors": 0, "skipped": 0, "disabled": 0}
     for child in node:
         if child.tag == "testsuite":
             for key, value in _junit(child, depth + 1).items():
                 counts[key] += value
-        elif child.tag == "testcase" and node.tag == "testsuite":
+        elif child.tag == "testcase":
+            # Node's built-in reporter writes top-level tests directly under <testsuites>.
             if not child.get("name", "").strip():
                 raise ValueError("Each JUnit testcase needs a name.")
             outcomes = []
@@ -66,16 +113,19 @@ def _junit(node: ET.Element, depth: int = 0) -> dict[str, int]:
                     raise ValueError("Unsupported JUnit testcase result element.")
             if len(set(outcomes)) > 1:
                 raise ValueError("Conflicting JUnit testcase results.")
-            outcome = outcomes[0] if outcomes else "passed"
             status = child.get("status")
-            if status not in {None, "run", outcome}:
+            if outcomes:
+                outcome = outcomes[0]
+            else:
+                outcome = "disabled" if status == "disabled" else "passed"
+            if status is not None and status not in _OUTCOMES[outcome]:
                 raise ValueError("Unsupported or conflicting JUnit testcase status.")
             result = child.get("result")
             if result not in {None, "completed", outcome}:
                 raise ValueError("Unsupported or conflicting JUnit testcase result.")
             counts["tests"] += 1
             if outcome != "passed":
-                counts[{"error": "errors", "failure": "failures", "skipped": "skipped"}[outcome]] += 1
+                counts[_TOTALS[outcome]] += 1
         elif child.tag not in {"properties", "system-err", "system-out"}:
             raise ValueError("Unsupported JUnit suite element.")
     for key, observed in counts.items():
@@ -145,10 +195,11 @@ def _collect_artifacts(junit: Path, coverage: Path, extra: Path | None,
     if not counts["tests"]:
         raise ValueError("JUnit contains no testcases.")
     failed = counts["failures"] + counts["errors"]
+    skipped = counts["skipped"] + counts["disabled"]
     values = {
-        "tests_passed": counts["tests"] - failed - counts["skipped"],
-        "tests_failed": failed, "tests_skipped": counts["skipped"],
-        "line_coverage_bp": _coverage(_report(read("coverage", coverage, REPORT_LIMIT), coverage)),
+        "tests_passed": counts["tests"] - failed - skipped,
+        "tests_failed": failed, "tests_skipped": skipped,
+        "line_coverage_bp": _coverage(_report(read("coverage", coverage, REPORT_LIMIT), coverage, "coverage")),
     }
     if extra is not None:
         extras = _extra(read("extra_metrics", extra, 32 * 1024))

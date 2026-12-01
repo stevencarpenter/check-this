@@ -4,8 +4,8 @@ Install the trusted build of check-this in the CI controller and deployment job.
 
 ## Configure the decision
 
-1. Copy `examples/policy.json` into operator-controlled configuration. Set the target repository and branch. Set `app_id` to the numeric ID of a dedicated metrics GitHub App.
-2. Define thresholds for the service's production failure modes. Each integer metric has one inclusive minimum or maximum. The gate requires at least one passing test, zero failed tests, and a zero test-process exit code. The sample also requires zero skipped tests, at least 90% line coverage, and zero failed critical journeys. The coverage and freshness settings are examples. Calibrate them against known incidents and clean changes.
+1. Copy `examples/policy.json` into operator-controlled configuration. Set the target repository and branch. Set `app_id` to the numeric ID of a dedicated metrics GitHub App. Set `check_name` to the check name that `begin` and `publish` receive in `--name`. Both commands default to `check-this/metrics`.
+2. Define thresholds for the service's production failure modes. Each integer metric has one inclusive minimum or maximum. The gate requires at least one passing test, zero failed tests, and a zero test-process exit code. The sample also requires zero skipped tests, at least 90% line coverage, and zero failed critical journeys. The coverage and freshness settings are examples. Calibrate them against known incidents and clean changes. `max_age_minutes` limits the evidence age for `gate`, `enforce`, and `approve`. The optional `max_release_age_minutes` sets a separate limit for `release`. Without it, `release` uses `max_age_minutes`. The gate allows 120 seconds of clock difference between the CI runner, GitHub, and the gate host.
 3. Install the metrics App on the target repository with checks write, commit statuses write, and read access to the relevant repository and PR. Give the approval identity pull requests write and access to read the evidence. The approver must be eligible to review the PR. Keep write credentials in the trusted controller.
 4. Require the `check-this/release` status from the trusted App on the production branch. Enable up-to-date checks, required reviews, and dismissal of stale approvals. Restrict bypasses. The `check-this/metrics` check reports collection success even when measurements fail policy. The required release status carries the policy outcome. [GitHub protected branches](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-protected-branches/about-protected-branches)
 5. Require the deployment job to run `release` before promotion. Give that job read access to the repository, checks, and retained artifact. Promote the exact verified bytes by digest. Keep this job and its deployment credentials outside PR control.
@@ -18,7 +18,8 @@ Serialize measurement and approval work per PR. Trigger a new attempt on changes
 
    ```sh
    check-this begin --repository "$REPOSITORY" --number "$PR" \
-     --base "$BASE" --head "$HEAD_SHA" --tested "$TESTED" --run-url "$RUN_URL"
+     --base "$BASE" --head "$HEAD_SHA" --tested "$TESTED" --run-url "$RUN_URL" \
+     --name "$CHECK_NAME"
    ```
 
 2. Build the test merge and run the service checks against the deployable artifact. Retain the artifact, JUnit XML, Cobertura XML, and any additional integer metrics under that immutable run. Capture the actual runner exit code, including on failure, and its completion time. Recover the files by run identity in the trusted publisher. For example, a critical journey suite can produce `{"critical_journey_failures": 0}`. Set that value from the executed suite.
@@ -28,7 +29,7 @@ Serialize measurement and approval work per PR. Trigger a new attempt on changes
    ```sh
    check-this publish --repository "$REPOSITORY" --number "$PR" \
      --base "$BASE" --head "$HEAD_SHA" --tested "$TESTED" --checkout "$MERGE_CHECKOUT" \
-     --check-id "$CHECK_ID" --run-url "$RUN_URL" --measured-at "$TEST_FINISHED_AT" \
+     --check-id "$CHECK_ID" --run-url "$RUN_URL" --name "$CHECK_NAME" --measured-at "$TEST_FINISHED_AT" \
      --test-exit "$TEST_EXIT" --junit "$JUNIT" --coverage "$COVERAGE" \
      --extra-metrics "$EXTRA_METRICS" --artifact "$ARTIFACT" > evidence.json
    ```

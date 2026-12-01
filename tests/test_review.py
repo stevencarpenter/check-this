@@ -1,4 +1,5 @@
 import os
+import subprocess
 import unittest
 from importlib.metadata import version
 from pathlib import Path
@@ -19,13 +20,13 @@ class ReviewTests(unittest.IsolatedAsyncioTestCase):
         build(self.repo)
         self.mcp = server(self.repo)
 
-    async def call(self, name, **params):
-        result = await self.mcp.call_tool(name, params)
+    async def call(self, name, mcp=None, **params):
+        result = await (mcp or self.mcp).call_tool(name, params)
         self.assertFalse(result.is_error, result.content)
         return result.structured_content
 
-    async def read(self, result, section=0, offset=0):
-        return await self.call("review_read", snapshot=result["snapshot"], section=section, offset=offset)
+    async def read(self, result, section=0, offset=0, mcp=None):
+        return await self.call("review_read", mcp, snapshot=result["snapshot"], section=section, offset=offset)
 
     async def test_evidence_at_exact_revision(self):
         branch = await self.call("review_git", kind="branch", base="main", head="candidate")
@@ -33,6 +34,7 @@ class ReviewTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(branch["base"], root["head"])
         self.assertIsNone(root["base"])
         self.assertEqual(root["sections"], 2)
+        self.assertFalse(root["invalid_utf8"])
         self.assertEqual(branch["sections"], 2)
         direct = await self.call("review_git", kind="range", base="main", head="candidate")
         self.assertEqual(direct["sections"], 3)
@@ -50,8 +52,66 @@ class ReviewTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("DENIED = 429", caller["text"])
         self.assertIsNone(caller["next_line"])
 
+    async def test_subdirectory_server_uses_repository_paths_and_keeps_bytes(self):
+        def git(*args):
+            subprocess.run(["git", *args], cwd=self.repo, check=True, capture_output=True)
+
+        (self.repo / "pkg").mkdir()
+        (self.repo / "pkg" / "local.py").write_text("value = 1\n")
+        (self.repo / "résumé.py").write_text("needle = 1\n")
+        (self.repo / "latin.py").write_bytes(b"name = 'caf\xe9'\n")
+        git("add", ".")
+        git("commit", "-m", "Add nested, non-ASCII, and Latin-1 files")
+        (self.repo / "pkg" / "local.py").write_text("value = 2\n")
+        (self.repo / "service.py").write_text("changed = True\n")
+        (self.repo / "latin.py").write_bytes(b"name = 'caf\xe8'\n")
+        git("commit", "-am", "Edit files inside and outside pkg")
+        git("config", "diff.relative", "true")
+        nested = server(self.repo / "pkg")
+
+        snap = await self.call("review_git", nested, kind="commit")
+        files = await self.call("review_files", nested, snapshot=snap["snapshot"])
+        headers = [entry["header"] for entry in files["files"]]
+        self.assertEqual(headers, ["a/latin.py b/latin.py", "a/pkg/local.py b/pkg/local.py",
+                                   "a/service.py b/service.py"])
+        self.assertTrue(snap["invalid_utf8"])
+        latin = (await self.read(snap, 0, mcp=nested))["text"]
+        self.assertIn("-name = 'caf\\xe9'", latin)
+        self.assertIn("+name = 'caf\\xe8'", latin)
+
+        found = await self.call("review_search", nested, revision="HEAD", literal="needle")
+        self.assertEqual(found["matches"], "résumé.py:1:needle = 1\n")
+        source = await self.call("review_source", nested, revision="HEAD", path=found["matches"].split(":")[0])
+        self.assertEqual(source["text"], "needle = 1")
+        blob = await self.call("review_source", nested, revision="HEAD", path="latin.py")
+        self.assertEqual(blob["text"], "name = 'caf\\xe8'")
+        self.assertTrue(blob["invalid_utf8"])
+
+    async def test_reviewed_attributes_cannot_hide_text(self):
+        def git(*args):
+            subprocess.run(["git", *args], cwd=self.repo, check=True, capture_output=True)
+
+        (self.repo / ".gitattributes").write_text("* -diff\n*.py binary\n")
+        (self.repo / "quota.py").write_text("def allowed(used, request, limit):\n    return True\n")
+        git("add", ".")
+        git("commit", "-m", "Mark text as binary")
+        (self.repo / "service.py").write_text("DENIED = 200\n")
+        git("add", "service.py")
+        (self.repo / "service.py").write_text("DENIED = 201\n")
+        (self.repo / "data.bin").write_bytes(b"\x00binary\x00")
+        git("add", "data.bin")
+        commit = await self.call("review_git", kind="commit")
+        self.assertIn("+    return True", (await self.read(commit, 1))["text"])
+        staged = await self.call("review_git", kind="staged")
+        files = await self.call("review_files", snapshot=staged["snapshot"])
+        texts = [(await self.read(staged, entry["section"]))["text"] for entry in files["files"]]
+        self.assertTrue(any("Binary files /dev/null and b/data.bin differ" in text for text in texts))
+        self.assertTrue(any("+DENIED = 200" in text for text in texts))
+        self.assertIn("+DENIED = 201", (await self.read(await self.call("review_git", kind="unstaged")))["text"])
+        found = await self.call("review_search", revision="HEAD", literal="return True")
+        self.assertEqual(found["matches"], "quota.py:2:    return True\n")
+
     async def test_index_and_worktree_snapshots(self):
-        import subprocess
         quota = self.repo / "quota.py"
         quota.write_text("stage = 1\n")
         subprocess.run(["git", "add", "quota.py"], cwd=self.repo, check=True)

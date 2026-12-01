@@ -33,13 +33,49 @@ class MetricsTests(unittest.TestCase):
             "tests_passed": 2, "tests_failed": 2, "tests_skipped": 1, "line_coverage_bp": 6666,
         })
 
+    def test_producer_formats(self):
+        # Reduced from CTest 4.5 --output-junit: pass, fail, SKIP_RETURN_CODE skip, and DISABLED.
+        ctest = """<?xml version="1.0" encoding="UTF-8"?>
+<testsuite name="(empty)" tests="4" failures="1" disabled="1" skipped="1" hostname="" time="0">
+  <testcase name="pass" classname="pass" status="run"><properties/><system-out></system-out></testcase>
+  <testcase name="fail" classname="fail" status="fail"><failure message="Failed"/><properties/></testcase>
+  <testcase name="skip" classname="skip" status="notrun"><skipped message="SKIP_RETURN_CODE=77"/></testcase>
+  <testcase name="dis" classname="dis" time="0" status="disabled"><system-out>Disabled</system-out></testcase>
+</testsuite>"""
+        # Reduced from node --test --test-reporter=junit: top-level tests sit directly under <testsuites>.
+        node = """<?xml version="1.0" encoding="utf-8"?>
+<testsuites>
+  <testcase name="top" time="0.000381" classname="test"/>
+  <testcase name="skipme" classname="test"><skipped type="skipped" message="true"/></testcase>
+  <testcase name="bad" classname="test" failure="x"><failure type="testCodeFailure" message="x">x</failure></testcase>
+  <testsuite name="suite" disabled="0" errors="0" tests="1" failures="0" skipped="0">
+    <testcase name="inner" classname="suite"/>
+  </testsuite>
+  <!-- tests 4 -->
+</testsuites>"""
+        # Reduced from gcovr 8.8 --cobertura, which declares an external DTD.
+        gcovr = """<?xml version='1.0' encoding='utf-8'?>
+<!DOCTYPE coverage SYSTEM 'https://github.com/cobertura/cobertura/blob/e5eea8679ebce047ec6ccdfdbf6cf2c14b376875/cobertura/src/site/htdocs/xml/coverage-04.dtd'>
+<coverage line-rate="1.0" lines-covered="1" lines-valid="1" version="gcovr 8.8"><packages><package name="">
+<classes><class name="m_c" filename="m.c"><methods><method name="main"><lines><line number="1" hits="1"/></lines>
+</method></methods><lines><line number="1" hits="1" branch="false"/></lines></class></classes></package></packages></coverage>"""
+        self.cover.write_text(gcovr)
+        for report, expected in ((ctest, {"tests_passed": 1, "tests_failed": 1, "tests_skipped": 2}),
+                                 (node, {"tests_passed": 2, "tests_failed": 1, "tests_skipped": 1})):
+            with self.subTest(report=report[:60]):
+                self.junit.write_text(report)
+                self.assertEqual(metrics.collect(self.junit, self.cover), {**expected, "line_coverage_bp": 10000})
+
     def test_junit_inconsistencies(self):
         for invalid in (
             '<testsuite tests="2"><testcase name="only"/></testsuite>',
             '<testsuite errors="0"><testcase name="broken"><error/></testcase></testsuite>',
             '<testsuite><testcase name="retry"><flakyFailure/></testcase></testsuite>',
             '<testsuite><testcase name="x" status="notrun"/></testsuite>',
+            '<testsuite><testcase name="x" status="disabled"><failure/></testcase></testsuite>',
+            '<testsuite disabled="0"><testcase name="x" status="disabled"/></testsuite>',
             '<testsuites/>', "<invalid", '<!DOCTYPE testsuite><testsuite/>',
+            '<!DOCTYPE testsuite SYSTEM "junit.dtd"><testsuite><testcase name="x"/></testsuite>',
         ):
             with self.subTest(invalid=invalid):
                 self.junit.write_text(invalid)
@@ -54,6 +90,10 @@ class MetricsTests(unittest.TestCase):
             original.replace('hits="0"', 'hits="-1"'),
             '<coverage lines-valid="1" lines-covered="1"/>',
             "<coverage/>", "<coverage",
+            '<!DOCTYPE coverage SYSTEM "c.dtd" [<!ENTITY n "2">]>' + original,
+            '<!DOCTYPE coverage SYSTEM "c.dtd">' + original.replace('lines-covered="2"', 'lines-covered="2&n;"'),
+            '<!DOCTYPE coverage SYSTEM "c.dtd">' + original.replace("</coverage>", "&n;</coverage>"),
+            '<!DOCTYPE report SYSTEM "c.dtd">' + original,
         ):
             with self.subTest(invalid=invalid):
                 self.cover.write_text(invalid)

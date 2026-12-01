@@ -1,11 +1,13 @@
+import hashlib
 import json
 import unittest
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
-from check_this.gate import Policy, decide, enforce, evaluate, strict_json
+from check_this import gate
+from check_this.gate import CLOCK_SKEW_SECONDS, Policy, decide, enforce, evaluate, strict_json
 
 POLICY = Path(__file__).resolve().parents[1] / "examples" / "policy.json"
 
@@ -35,6 +37,17 @@ class GateTests(unittest.TestCase):
         self.api.runs.return_value = [self.run_check()]
         return decide(self.api, self.policy, 12, approve=True, **params)
 
+    def assert_blocked(self, result, reason):
+        self.assertEqual(result["decision"], "block")
+        self.assertIn(reason, " ".join(result["reasons"]))
+
+    def frozen(self, now):
+        class Frozen(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return now
+        return patch.object(gate, "datetime", Frozen)
+
     def test_passing_approval_records_measurements_and_retries(self):
         result = self.decision()
         self.assertEqual(result["approval"], "submitted")
@@ -52,6 +65,11 @@ class GateTests(unittest.TestCase):
             {"app_id":15368}, {"max_age_minutes":0}, {"version":True}, {"rules":{}},
             {"rules":{**self.policy.rules, "tests_passed":{"op":"min","value":0}}},
             {"rules":{**self.policy.rules, "test_exit_code":{"op":"max","value":1}}},
+            {"rules":{**self.policy.rules, "tests_failed":{"op":"max","value":1}}},
+            {"rules":{**self.policy.rules, "tests_passed":{"op":"max","value":5}}},
+            {"rules":{k: v for k, v in self.policy.rules.items() if k != "tests_failed"}},
+            {"rules":{k: v for k, v in self.policy.rules.items() if k != "test_exit_code"}},
+            {"max_release_age_minutes":0},
         ]:
             with self.subTest(changes=changes), self.assertRaises(ValueError):
                 Policy.model_validate(self.policy.model_dump() | changes)
@@ -75,26 +93,57 @@ class GateTests(unittest.TestCase):
 
     def test_invalid_envelopes(self):
         data = deepcopy(self.data)
-        for changes in [
-            {"number": True}, {"repository":"other/repo"}, {"head":"0"*40}, {"base":"0"*40},
-            {"tested":"0"*40}, {"number":42}, {"artifacts":{"junit":"1"*64}},
-            {"metrics":self.metrics | {"tests_failed":False}}, {"run_url":"file:///tmp/r"},
-            {"measured_at":(self.now - timedelta(minutes=61)).isoformat()},
-            {"measured_at":(self.now + timedelta(seconds=2)).isoformat()}, {"measured_at":"2025-01-02"},
+        envelope, target = "Invalid measurement envelope", "Measurements refer to a different"
+        future = (self.now + timedelta(seconds=CLOCK_SKEW_SECONDS + 60)).isoformat()
+        for changes, reason in [
+            ({"number": True}, envelope), ({"repository":"other/repo"}, target), ({"head":"0"*40}, target),
+            ({"base":"0"*40}, target), ({"tested":"0"*40}, target), ({"number":42}, target),
+            ({"artifacts":{"junit":"1"*64}}, envelope), ({"metrics":self.metrics | {"tests_failed":False}}, envelope),
+            ({"run_url":"file:///tmp/r"}, envelope),
+            ({"measured_at":(self.now - timedelta(minutes=61)).isoformat()}, "Test run expired"),
+            ({"measured_at":future}, "later than the check completion"), ({"measured_at":"2025-01-02"}, envelope),
         ]:
             with self.subTest(changes=changes):
                 self.data = data | changes
-                self.assertEqual(self.decision()["decision"], "block")
+                self.assert_blocked(self.decision(), reason)
         self.api.approve.assert_not_called()
+
+    def test_clock_skew_allowance_and_age_boundary(self):
+        within = timedelta(seconds=CLOCK_SKEW_SECONDS - 10)
+        beyond = timedelta(seconds=CLOCK_SKEW_SECONDS + 10)
+        with self.frozen(self.now):
+            self.data["measured_at"] = (self.now + within).isoformat()
+            self.run["completed_at"] = (self.now + within).isoformat()
+            self.assertEqual(self.decision()["decision"], "pass")
+            self.run["completed_at"] = self.now.isoformat()
+            self.assertEqual(self.decision()["decision"], "pass")  # Runner clock ahead of GitHub.
+            self.run["completed_at"] = (self.now + beyond).isoformat()
+            self.assert_blocked(self.decision(), "in the future")
+            self.data["measured_at"] = self.run["completed_at"] = (self.now - timedelta(minutes=60)).isoformat()
+            self.assertEqual(self.decision()["decision"], "pass")
+            self.data["measured_at"] = (self.now - timedelta(minutes=60, seconds=1)).isoformat()
+            self.assert_blocked(self.decision(), "Test run expired")
+
+    def test_unparseable_summary_blocks_and_marks_error(self):
+        self.api.runs.return_value = [self.run_check(summary="[" * 200000 + "]" * 200000)]
+        self.assert_blocked(evaluate(self.api, self.policy, 12), "Invalid measurement envelope")
+        self.api.pull.side_effect = RecursionError()
+        with self.assertRaises(RecursionError):
+            enforce(self.api, self.policy, 12, self.pr["merge_commit"])
+        self.assertEqual(self.api.gate_status.call_args.args[2], "error")
 
     def test_no_approval_for_untrusted_or_incomplete_run(self):
         good = self.run_check()
-        for checks in [[], [good, good], [good | {"app_id":42}], [good | {"head_sha":"f"*40}],
-                       [good | {"status":"queued"}], [good | {"conclusion":"skipped"}],
-                       [good | {"summary":"{}"}], [good | {"completed_at":None}]]:
+        count, state, envelope = "Expected one current check", "must complete successfully", "Invalid measurement"
+        for checks, reason in [([], count), ([good, good], count), ([good | {"app_id":42}], count),
+                               ([good | {"head_sha":"f"*40}], state), ([good | {"status":"queued"}], state),
+                               ([good | {"conclusion":"skipped"}], state), ([good | {"summary":"{}"}], envelope),
+                               ([good | {"completed_at":None}], envelope)]:
             with self.subTest(checks=checks):
                 self.api.runs.return_value = checks
-                self.assertEqual(decide(self.api, self.policy, 12, approve=True)["decision"], "block")
+                self.assert_blocked(decide(self.api, self.policy, 12, approve=True), reason)
+        self.api.runs.assert_called_with(self.policy.repository, self.pr["head"], self.policy.check_name,
+                                         self.policy.app_id)
         self.api.approve.assert_not_called()
 
     def test_invalid_pr_state(self):
@@ -107,11 +156,13 @@ class GateTests(unittest.TestCase):
         self.api.approve.assert_not_called()
 
     def test_changed_measurement_or_merge_blocks_before_submission(self):
-        for field in ["measurement", "merge"]:
+        for field in ["measurement", "merge", "head"]:
             self.api.pull.side_effect = None
             self.api.runs.side_effect = None
             if field == "merge":
                 self.api.pull.side_effect = [self.pr, self.pr | {"merge_commit":"f"*40}]
+            elif field == "head":
+                self.api.pull.side_effect = [self.pr, self.pr | {"head":"9"*40}]
             else:
                 self.api.runs.side_effect = [[self.run_check()], [self.run_check(id=55)]]
             with self.subTest(field=field):
@@ -133,12 +184,35 @@ class GateTests(unittest.TestCase):
         deployed = "e"*40
         self.api.pull.return_value = self.pr | {"merged":True, "state":"closed", "merge_commit":deployed}
         self.api.runs.return_value = [self.run_check()]
-        def release(digest="3"*64):
-            return evaluate(self.api, self.policy, 12, release_commit=deployed, artifact_sha256=digest)
+        def release(digest="3"*64, policy=self.policy):
+            return evaluate(self.api, policy, 12, release_commit=deployed, artifact_sha256=digest)
         self.assertEqual(release()["decision"], "pass")
-        self.assertEqual(release("4"*64)["decision"], "block")
+        self.api.tree.assert_any_call(self.policy.repository, deployed)
+        self.api.tree.assert_any_call(self.policy.repository, self.pr["merge_commit"])
+        self.assert_blocked(release("4"*64), "artifact SHA-256")
         self.api.tree.side_effect = ["a"*40, "b"*40]
-        self.assertEqual(release()["decision"], "block")
+        self.assert_blocked(release(), "source tree differs")
+        self.api.tree.side_effect = None
+        self.api.pull.return_value = self.pr | {"merged":True, "state":"closed", "merge_commit":"f"*40}
+        self.assert_blocked(release(), "deployment revision")
         self.api.pull.return_value = self.pr
-        self.assertEqual(release()["decision"], "block")
+        self.assert_blocked(release(), "deployment revision")
         self.api.approve.assert_not_called()
+
+    def test_release_age_limit(self):
+        deployed = "e"*40
+        self.api.pull.return_value = self.pr | {"merged":True, "state":"closed", "merge_commit":deployed}
+        self.data["measured_at"] = self.run["completed_at"] = (self.now - timedelta(hours=2)).isoformat()
+        self.api.runs.return_value = [self.run_check()]
+        def release(policy):
+            return evaluate(self.api, policy, 12, release_commit=deployed, artifact_sha256="3"*64)
+        self.assert_blocked(release(self.policy), "limit is 60 minutes")
+        relaxed = Policy.model_validate(self.policy.model_dump(exclude_none=True) | {"max_release_age_minutes": 1440})
+        self.assertEqual(release(relaxed)["decision"], "pass")
+        self.api.pull.return_value = self.pr
+        self.assert_blocked(evaluate(self.api, relaxed, 12), "limit is 60 minutes")
+
+    def test_unset_release_age_keeps_policy_digest(self):
+        fields = self.policy.model_dump(exclude={"max_release_age_minutes"})
+        legacy = json.dumps(fields, sort_keys=True, separators=(",", ":")).encode()
+        self.assertEqual(self.policy.digest(), hashlib.sha256(legacy).hexdigest())

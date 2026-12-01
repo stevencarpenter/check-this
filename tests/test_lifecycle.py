@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from urllib.parse import parse_qs, urlsplit
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -34,8 +35,12 @@ def simulate_github(args):
     elif args[:2] == ["api", prefix + "/pulls/7"]:
         result = pr
     elif args[0] == "api" and args[1].startswith(prefix + "/commits/" + pr["head"] + "/check-runs?"):
-        assert "filter=latest" in args[1]
-        latest = state["runs"][-1:]
+        query = parse_qs(urlsplit(args[1]).query, strict_parsing=True)
+        assert query["filter"] == ["latest"]
+        assert "app_id" in query, "the trusted GitHub App ID must be requested"
+        matching = [run for run in state["runs"]
+                    if run["name"] == query["check_name"][0] and run["app_id"] == int(query["app_id"][0])]
+        latest = matching[-1:]
         result = {"total_count": len(latest), "runs": latest}
     elif args[:3] == ["api", "POST", "graphql"]:
         result = {"data": {"repository": {"pullRequest": {"viewerLatestReview": state["review"]}}}}
@@ -136,6 +141,19 @@ class ReleaseLifecycleTests(unittest.TestCase):
         verified = cli("verify-artifacts", "--evidence", "evidence.json", *inputs)
         self.assertEqual(verified["verified_artifacts"], evidence["artifacts"])
         self.assertEqual(cli("gate", *target)["decision"], "pass")
+
+        state = json.loads(state_path.read_text())
+        trusted = state["runs"][-1]
+        later = datetime.now(timezone.utc).isoformat()
+        foreign = trusted | {"id": 9001, "app_id": 15368, "completed_at": later, "summary": "forged evidence"}
+        renamed = trusted | {"id": 9002, "name": trusted["name"] + " other", "completed_at": later,
+                             "summary": "other check evidence"}
+        state["runs"] += [foreign, renamed]
+        state_path.write_text(json.dumps(state))
+        self.assertEqual(cli("gate", *target)["decision"], "pass")
+        self.assertEqual(cli("verify-artifacts", "--evidence", "evidence.json", *inputs)["verified_artifacts"],
+                         evidence["artifacts"])
+
         self.assertEqual(cli("approve", *target)["approval"], "submitted")
         self.assertEqual(cli("approve", *target)["approval"], "already_approved")
         self.assertEqual(cli("enforce", *target, "--expect-merge", tested)["decision"], "pass")

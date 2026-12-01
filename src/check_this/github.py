@@ -72,10 +72,14 @@ class GitHub:
             raise ValueError("GitHub returned a different Git commit.")
         return _sha(commit.get("tree"))
 
-    def runs(self, repository: str, head: str, name: str) -> list[dict]:
+    def runs(self, repository: str, head: str, name: str, app_id: int | None = None) -> list[dict]:
         if not name:
             raise ValueError("Supply the exact check name.")
-        query = urlencode({"check_name": name, "filter": "latest", "per_page": 100})
+        if app_id is not None and (type(app_id) is not int or app_id < 1):
+            raise ValueError("Supply a positive GitHub App ID.")
+        # Filter by App so that a newer same-name check from another App cannot replace the trusted run.
+        query = urlencode({"check_name": name, "filter": "latest", "per_page": 100,
+                           **({"app_id": app_id} if app_id is not None else {})})
         path = f"/repos/{_repository(repository)}/commits/{_sha(head)}/check-runs?{query}"
         page = self._api(path, select="""{total_count,runs:[.check_runs[]|
           {id,name,app_id:.app.id,head_sha,status,conclusion,completed_at,
@@ -90,6 +94,8 @@ class GitHub:
                 raise ValueError("GitHub returned a check for a different commit or name.")
             if type(check.get("app_id")) is not int or type(check.get("id")) is not int:
                 raise ValueError("GitHub returned a check without a valid App or run ID.")
+            if app_id is not None and check["app_id"] != app_id:
+                raise ValueError("GitHub returned a check from a different App.")
         return runs
 
     def already_approved(self, repository: str, number: int, head: str, body: str) -> bool:
