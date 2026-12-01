@@ -100,6 +100,12 @@ class MetricsTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     metrics.collect(self.junit, self.cover)
 
+    def test_parser_rejects_a_declaration_left_by_the_prolog_scan(self):
+        subset = b'<!DOCTYPE coverage SYSTEM "c.dtd" [<!ENTITY n "2">]><coverage lines-covered="&n;"/>'
+        with patch.object(metrics, "_without_doctype", side_effect=lambda data, root: data):
+            with self.assertRaisesRegex(ValueError, "omit XML DTDs"):
+                metrics._report(subset, self.cover, "coverage")
+
     def test_extra_metrics_reject_ambiguous_values(self):
         extra = self.root / "extra.json"
         for value in ('[]', '{"hits":true}', '{"hits":2.0}', '{"hits":1,"hits":2}',
@@ -188,6 +194,7 @@ class MetricsTests(unittest.TestCase):
                                         }, "metrics": {
                                             **metrics.collect(self.junit, self.cover), "regressions": 0, "test_exit_code": 1}})
             self.assertEqual(writes[0]["head_sha"], head)
+            self.assertTrue(writes[0]["external_id"].startswith("pr/9/"))
             self.assertEqual(writes[0]["name"], "check-this/metrics")
             self.assertEqual(writes[0]["conclusion"], "success")
             archive = self.root / "evidence.json"

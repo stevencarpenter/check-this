@@ -7,7 +7,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from check_this import gate
-from check_this.gate import CLOCK_SKEW_SECONDS, Policy, decide, enforce, evaluate, strict_json
+from check_this.gate import CLOCK_SKEW_SECONDS, Policy, attempt_id, decide, enforce, evaluate, strict_json
 
 POLICY = Path(__file__).resolve().parents[1] / "examples" / "policy.json"
 
@@ -26,6 +26,7 @@ class GateTests(unittest.TestCase):
                          measured_at=self.now.isoformat(), run_url="https://ci.example/runs/99",
                          artifacts={"junit":"1"*64, "coverage":"2"*64, "artifact":"3"*64, "extra_metrics":"4"*64})
         self.run = dict(name=self.policy.check_name, id=54, app_id=self.policy.app_id, head_sha=self.pr["head"],
+                        external_id=attempt_id(12, "e"*64),
                         status="completed", conclusion="success", completed_at=self.now.isoformat())
         self.api.already_approved.return_value = False
         self.api.tree.return_value = "d"*40
@@ -134,7 +135,7 @@ class GateTests(unittest.TestCase):
 
     def test_no_approval_for_untrusted_or_incomplete_run(self):
         good = self.run_check()
-        count, state, envelope = "Expected one current check", "must complete successfully", "Invalid measurement"
+        count, state, envelope = "Expected measurement attempts", "must complete successfully", "Invalid measurement"
         for checks, reason in [([], count), ([good, good], count), ([good | {"app_id":42}], count),
                                ([good | {"head_sha":"f"*40}], state), ([good | {"status":"queued"}], state),
                                ([good | {"conclusion":"skipped"}], state), ([good | {"summary":"{}"}], envelope),
@@ -145,6 +146,41 @@ class GateTests(unittest.TestCase):
         self.api.runs.assert_called_with(self.policy.repository, self.pr["head"], self.policy.check_name,
                                          self.policy.app_id)
         self.api.approve.assert_not_called()
+
+    def test_newest_attempt_for_this_pr_is_authoritative(self):
+        ours = self.run_check()
+        other_pr = self.run_check(id=90, external_id=attempt_id(13, "f"*64),
+                                  summary=json.dumps({**self.data, "number": 13}))
+        self.api.runs.return_value = [ours, other_pr]
+        self.assertEqual(evaluate(self.api, self.policy, 12)["evidence"]["id"], 54)
+        self.assertEqual(evaluate(self.api, self.policy, 12)["decision"], "pass")
+        for newer, reason in [
+            (self.run_check(id=60, status="in_progress", conclusion=None, completed_at=None, summary=None),
+             "latest measurement attempt"),
+            (self.run_check(id=60, conclusion="failure"), "latest measurement attempt"),
+        ]:
+            with self.subTest(newer=newer["status"]):
+                # Listed first, as a completion-ordered list would place an older finished attempt.
+                self.api.runs.return_value = [ours, newer]
+                self.assert_blocked(evaluate(self.api, self.policy, 12), reason)
+        for unattributed in [None, "e"*64, attempt_id(1, "e"*64), "pr/12"]:
+            with self.subTest(external_id=unattributed):
+                self.api.runs.return_value = [self.run_check(external_id=unattributed)]
+                self.assert_blocked(evaluate(self.api, self.policy, 12), "Expected measurement attempts")
+
+    def test_expected_run_url_rejects_evidence_from_an_earlier_run(self):
+        self.api.runs.return_value = [self.run_check()]
+        current = self.data["run_url"]
+        self.assertEqual(evaluate(self.api, self.policy, 12, expected_run_url=current)["decision"], "pass")
+        restarted = "https://ci.example/runs/100"
+        self.assert_blocked(evaluate(self.api, self.policy, 12, expected_run_url=restarted), "different CI run")
+        result = enforce(self.api, self.policy, 12, self.pr["merge_commit"], restarted)
+        self.assertEqual(result["decision"], "block")
+        self.assertEqual(self.api.gate_status.call_args.args[2], "failure")
+        self.assertEqual(self.decision(expected_run_url=restarted)["decision"], "block")
+        self.api.approve.assert_not_called()
+        with self.assertRaises(ValueError):
+            evaluate(self.api, self.policy, 12, expected_run_url="")
 
     def test_invalid_pr_state(self):
         for changes in [{"state":"closed"}, {"branch":"other"}, {"draft":True}, {"mergeable":None},

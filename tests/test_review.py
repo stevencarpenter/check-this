@@ -44,9 +44,10 @@ class ReviewTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("quota.py", files["files"][0]["header"])
         self.assertIn("+    return used + request < limit", (await self.read(branch))["text"])
         matches = await self.call("review_search", revision=branch["head"], literal="allowed(")
-        self.assertIn("service.py:7:", matches["matches"])
+        self.assertIn({"path": "service.py", "line": 7, "text": "    if not allowed(used, request, LIMIT):"},
+                      matches["matches"])
         missing = await self.call("review_search", revision=branch["head"], literal="no_such_symbol")
-        self.assertEqual(missing["matches"], "")
+        self.assertEqual(missing["matches"], [])
         caller = await self.call("review_source", revision=branch["head"], path="service.py")
         self.assertIn("LIMIT = 100", caller["text"])
         self.assertIn("DENIED = 429", caller["text"])
@@ -80,8 +81,8 @@ class ReviewTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("+name = 'caf\\xe8'", latin)
 
         found = await self.call("review_search", nested, revision="HEAD", literal="needle")
-        self.assertEqual(found["matches"], "résumé.py:1:needle = 1\n")
-        source = await self.call("review_source", nested, revision="HEAD", path=found["matches"].split(":")[0])
+        self.assertEqual(found["matches"], [{"path": "résumé.py", "line": 1, "text": "needle = 1"}])
+        source = await self.call("review_source", nested, revision="HEAD", path=found["matches"][0]["path"])
         self.assertEqual(source["text"], "needle = 1")
         blob = await self.call("review_source", nested, revision="HEAD", path="latin.py")
         self.assertEqual(blob["text"], "name = 'caf\\xe8'")
@@ -109,7 +110,30 @@ class ReviewTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any("+DENIED = 200" in text for text in texts))
         self.assertIn("+DENIED = 201", (await self.read(await self.call("review_git", kind="unstaged")))["text"])
         found = await self.call("review_search", revision="HEAD", literal="return True")
-        self.assertEqual(found["matches"], "quota.py:2:    return True\n")
+        self.assertEqual(found["matches"], [{"path": "quota.py", "line": 2, "text": "    return True"}])
+
+    async def test_search_paths_cannot_forge_matches(self):
+        def git(*args):
+            subprocess.run(["git", *args], cwd=self.repo, check=True, capture_output=True)
+
+        forged = "x.py\nquota.py:2:    return True"
+        (self.repo / forged).write_text("marker = 1\n")
+        (self.repo / "long.py").write_text("marker = '" + "y" * 3000 + "'\n")
+        for n in range(205):
+            (self.repo / f"m{n:03}.py").write_text("marker = 2\n")
+        git("add", ".")
+        git("commit", "-m", "Add a newline filename and many matches")
+        first = await self.call("review_search", revision="HEAD", literal="marker")
+        self.assertEqual(len(first["matches"]), 200)
+        rest = await self.call("review_search", revision="HEAD", literal="marker", offset=first["next_offset"])
+        self.assertIsNone(rest["next_offset"])
+        found = first["matches"] + rest["matches"]
+        self.assertIn({"path": forged, "line": 1, "text": "marker = 1"}, found)
+        self.assertNotIn("quota.py", [m["path"] for m in found])
+        self.assertTrue(next(m for m in found if m["path"] == "long.py")["truncated"])
+        paths = [m["path"] for m in found]
+        self.assertEqual(len(paths), 207)
+        self.assertEqual(len(set(paths)), 207)
 
     async def test_index_and_worktree_snapshots(self):
         quota = self.repo / "quota.py"

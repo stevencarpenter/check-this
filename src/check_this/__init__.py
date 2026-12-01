@@ -215,9 +215,9 @@ def server(repo: Path, policy_path: Path | None = None) -> MCPServer:
     @tool(LOCAL)
     def review_search(revision: str, literal: Annotated[str, Field(min_length=1, max_length=500)],
                       offset: Index = 0) -> dict[str, Any]:
-        """Find a literal in tracked text at a local commit. Returns path:line:text matches.
-        Paths are verbatim repository-relative paths that review_source accepts.
-        Continue at next_offset (characters). Use a returned commit ID to pin later calls.
+        """Find a literal in tracked text at a local commit. Returns path, line, and text records.
+        Each path is the verbatim repository-relative path that review_source accepts.
+        Continue at next_offset (a match index). Use a returned commit ID to pin later calls.
         """
         if "\n" in literal or "\x00" in literal:
             raise ValueError("Supply a single-line search string.")
@@ -230,11 +230,21 @@ def server(repo: Path, policy_path: Path | None = None) -> MCPServer:
         if b"".join(b"%s\0%s\0%s\n" % r for r in records) != found or not all(
                 path.startswith(prefix) for path, _, _ in records):
             raise ValueError("git grep returned output in an unexpected format.")
-        matches, escaped = decode(b"".join(b"%s:%s:%s\n" % (path.removeprefix(prefix), number, text)
-                                           for path, number, text in records))
-        end = min(offset + PAGE, len(matches))
-        return {"revision": sha, "matches": matches[offset:end],
-                "next_offset": end if end < len(matches) else None, "invalid_utf8": escaped}
+        matches, escaped, size, end = [], False, 0, offset
+        for path, number, text in records[offset:]:
+            if matches and (len(matches) == 200 or size + len(path) + len(text) > PAGE):
+                break
+            name, bad_name = decode(path.removeprefix(prefix))
+            line, bad_line = decode(text[:1000])
+            match = {"path": name, "line": int(number), "text": line}
+            if len(text) > 1000:
+                match["truncated"] = True
+            matches.append(match)
+            escaped = escaped or bad_name or bad_line
+            size += len(path) + min(len(text), 1000)
+            end += 1
+        return {"revision": sha, "matches": matches,
+                "next_offset": end if end < len(records) else None, "invalid_utf8": escaped}
 
     @tool(LOCAL)
     def review_source(revision: str, path: str, start_line: Annotated[int, Field(ge=1)] = 1) -> dict[str, Any]:
@@ -275,14 +285,18 @@ def server(repo: Path, policy_path: Path | None = None) -> MCPServer:
         api = GitHub(repo)
 
         @tool(REMOTE)
-        def gate_pr(number: Annotated[int, Field(gt=0)], expected_merge: str | None = None) -> dict[str, Any]:
+        def gate_pr(number: Annotated[int, Field(gt=0)], expected_merge: str | None = None,
+                    expected_run_url: str | None = None) -> dict[str, Any]:
             """Evaluate the configured repository's release policy. Return measured thresholds and provenance."""
-            return decide(api, Policy.load(policy_path), number, expected_merge=expected_merge)
+            return decide(api, Policy.load(policy_path), number, expected_merge=expected_merge,
+                          expected_run_url=expected_run_url)
 
         @tool(ToolAnnotations(read_only_hint=False, destructive_hint=False, open_world_hint=True))
-        def approve_pr(number: Annotated[int, Field(gt=0)], expected_merge: str | None = None) -> dict[str, Any]:
+        def approve_pr(number: Annotated[int, Field(gt=0)], expected_merge: str | None = None,
+                       expected_run_url: str | None = None) -> dict[str, Any]:
             """Submit a GitHub approval only after a fresh passing measurement for the configured repository."""
-            return decide(api, Policy.load(policy_path), number, approve=True, expected_merge=expected_merge)
+            return decide(api, Policy.load(policy_path), number, approve=True, expected_merge=expected_merge,
+                          expected_run_url=expected_run_url)
 
     return mcp
 

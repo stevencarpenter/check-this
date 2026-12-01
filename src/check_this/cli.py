@@ -24,6 +24,8 @@ def main() -> None:
         command = sub.add_parser(name, help=help_text)
         command.add_argument("--pr", type=int, required=True)
         command.add_argument("--expect-merge", metavar="SHA", required=name == "enforce", help="Require this exact tested merge revision")
+        command.add_argument("--expect-run-url", metavar="URL", required=name == "enforce",
+                             help="Require evidence from this CI run, the attempt the controller started last")
         command.add_argument("--policy", type=Path, default=argparse.SUPPRESS, help="Trusted operator policy")
     release = sub.add_parser("release", help="Verify a merged revision and the exact artifact before deployment")
     release.add_argument("--policy", type=Path, default=argparse.SUPPRESS)
@@ -49,9 +51,10 @@ def main() -> None:
             from .metrics import file_sha256
             result = evaluate(api, policy, args.pr, release_commit=args.commit, artifact_sha256=file_sha256(args.artifact))
         elif args.command == "enforce":
-            result = enforce(api, policy, args.pr, args.expect_merge)
+            result = enforce(api, policy, args.pr, args.expect_merge, args.expect_run_url)
         else:
-            result = decide(api, policy, args.pr, approve=args.command == "approve", expected_merge=args.expect_merge)
+            result = decide(api, policy, args.pr, approve=args.command == "approve", expected_merge=args.expect_merge,
+                            expected_run_url=args.expect_run_url)
     except (OSError, ValueError) as exc:
         print(json.dumps({"decision": "error", "reason": str(exc)}, ensure_ascii=True), file=sys.stderr if args.command is None else sys.stdout)
         raise SystemExit(2) from None

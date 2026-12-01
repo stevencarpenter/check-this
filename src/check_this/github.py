@@ -77,21 +77,33 @@ class GitHub:
             raise ValueError("Supply the exact check name.")
         if app_id is not None and (type(app_id) is not int or app_id < 1):
             raise ValueError("Supply a positive GitHub App ID.")
-        # Filter by App so that a newer same-name check from another App cannot replace the trusted run.
-        query = urlencode({"check_name": name, "filter": "latest", "per_page": 100,
-                           **({"app_id": app_id} if app_id is not None else {})})
-        path = f"/repos/{_repository(repository)}/commits/{_sha(head)}/check-runs?{query}"
-        page = self._api(path, select="""{total_count,runs:[.check_runs[]|
-          {id,name,app_id:.app.id,head_sha,status,conclusion,completed_at,
-           summary:.output.summary,html_url}]}""")
-        if not isinstance(page, dict) or not isinstance(page.get("runs"), list):
-            raise ValueError("GitHub did not return a check-run list.")
-        runs = page["runs"]
-        if type(page.get("total_count")) is not int or page["total_count"] != len(runs):
+        # List every attempt. The caller selects the newest attempt itself instead of relying on
+        # filter=latest, which orders by completion and can hide a newer unfinished attempt.
+        # Filter by App so that a same-name check from another App cannot appear.
+        runs: list = []
+        total = None
+        for number in range(1, 11):
+            query = urlencode({"check_name": name, "filter": "all", "per_page": 100, "page": number,
+                               **({"app_id": app_id} if app_id is not None else {})})
+            path = f"/repos/{_repository(repository)}/commits/{_sha(head)}/check-runs?{query}"
+            page = self._api(path, select="""{total_count,runs:[.check_runs[]|
+              {id,name,app_id:.app.id,head_sha,external_id,status,conclusion,completed_at,
+               summary:.output.summary,html_url}]}""")
+            if not isinstance(page, dict) or not isinstance(page.get("runs"), list):
+                raise ValueError("GitHub did not return a check-run list.")
+            if type(page.get("total_count")) is not int or total not in (None, page["total_count"]):
+                raise ValueError("GitHub returned an incomplete check-run list.")
+            total = page["total_count"]
+            runs.extend(page["runs"])
+            if len(runs) >= total or not page["runs"]:
+                break
+        if len(runs) != total:
             raise ValueError("GitHub returned an incomplete check-run list.")
         for check in runs:
             if not isinstance(check, dict) or check.get("head_sha") != head or check.get("name") != name:
                 raise ValueError("GitHub returned a check for a different commit or name.")
+            if check.get("external_id") is not None and not isinstance(check["external_id"], str):
+                raise ValueError("GitHub returned a check with an invalid external ID.")
             if type(check.get("app_id")) is not int or type(check.get("id")) is not int:
                 raise ValueError("GitHub returned a check without a valid App or run ID.")
             if app_id is not None and check["app_id"] != app_id:

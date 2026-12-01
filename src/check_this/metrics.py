@@ -12,7 +12,7 @@ from xml.etree import ElementTree as ET
 from xml.parsers import expat
 
 from . import run
-from .gate import strict_json
+from .gate import attempt_id, strict_json
 from .github import GitHub, _number, _repository, _sha
 
 REPORT_LIMIT = 32 * 1024 * 1024
@@ -69,6 +69,12 @@ def _without_doctype(data: bytes, doctype_root: str | None) -> bytes:
     return data
 
 
+class _NoDoctype(ET.TreeBuilder):
+    def doctype(self, name: str, pubid: str | None, system: str | None) -> None:
+        # _without_doctype removed the one accepted declaration. Any other declaration is rejected.
+        raise ValueError("CI reports must omit XML DTDs and internal DTD subsets.")
+
+
 def _read(path: Path, limit: int) -> bytes:
     if not path.is_file():
         raise ValueError(f"Expected a regular file for {path}.")
@@ -81,7 +87,7 @@ def _read(path: Path, limit: int) -> bytes:
 
 def _report(data: bytes, path: Path, doctype_root: str | None = None) -> ET.Element:
     try:
-        return ET.fromstring(_without_doctype(data, doctype_root))
+        return ET.fromstring(_without_doctype(data, doctype_root), parser=ET.XMLParser(target=_NoDoctype()))
     except ET.ParseError as exc:
         raise ValueError(f"Invalid XML in {path}.") from exc
 
@@ -241,7 +247,7 @@ def _identity(args: argparse.Namespace) -> dict:
         raise ValueError("Supply an HTTPS run URL from the trusted CI controller.")
     identity = [args.repository.lower(), args.number, args.base, args.head, args.tested, args.name, args.run_url]
     digest = hashlib.sha256(json.dumps(identity, separators=(",", ":")).encode()).hexdigest()
-    return {"name": args.name, "head_sha": args.head, "external_id": digest}
+    return {"name": args.name, "head_sha": args.head, "external_id": attempt_id(args.number, digest)}
 
 
 def _check(api: GitHub, method: str, path: str, payload: dict | None = None) -> dict:

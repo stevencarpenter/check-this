@@ -18,6 +18,14 @@ Count = Annotated[int, Field(ge=0, le=2**53 - 1)]
 CLOCK_SKEW_SECONDS = 120
 
 
+def attempt_id(number: int, digest: str) -> str:
+    """Return the check run external_id for one measurement attempt on one PR.
+
+    Check runs attach to a head commit, which several PRs can share. The PR prefix assigns each attempt to its PR.
+    """
+    return f"pr/{number}/{digest}"
+
+
 def strict_json(raw: str) -> dict:
     def unique(pairs):
         result = {}
@@ -119,13 +127,16 @@ class Evidence(StrictModel):
 
 
 def evaluate(api, policy: Policy, number: int, expected_merge: str | None = None, *,
-             release_commit: str | None = None, artifact_sha256: str | None = None) -> dict:
+             release_commit: str | None = None, artifact_sha256: str | None = None,
+             expected_run_url: str | None = None) -> dict:
     if type(number) is not int or number < 1:
         raise ValueError("PR number must be a positive integer.")
     if expected_merge is not None and not SHA.fullmatch(expected_merge):
         raise ValueError("Expected merge revision must be a full GitHub commit SHA.")
     if release_commit is not None and (not SHA.fullmatch(release_commit) or not artifact_sha256):
         raise ValueError("Release verification requires the deployed commit SHA and artifact digest.")
+    if expected_run_url is not None and not expected_run_url:
+        raise ValueError("Supply a nonempty expected CI run URL.")
     pr = api.pull(policy.repository, number)
     problems = []
     report = {
@@ -154,13 +165,18 @@ def evaluate(api, policy: Policy, number: int, expected_merge: str | None = None
         return report
 
     runs = api.runs(policy.repository, pr["head"], policy.check_name, policy.app_id)
-    trusted = [r for r in runs if r["name"] == policy.check_name and r["app_id"] == policy.app_id]
-    if len(trusted) != 1:
-        problems.append(f"Expected one current check from app {policy.app_id}. Found {len(trusted)}.")
+    prefix = attempt_id(number, "")
+    attempts = [r for r in runs if r["name"] == policy.check_name and r["app_id"] == policy.app_id
+                and isinstance(r.get("external_id"), str) and r["external_id"].startswith(prefix)]
+    ids = [r["id"] for r in attempts]
+    if not attempts or len(set(ids)) != len(ids):
+        problems.append(f"Expected measurement attempts for PR {number} from app {policy.app_id} with unique IDs. "
+                        f"Found {len(attempts)}.")
         return report
-    run = trusted[0]
+    # The newest attempt is authoritative. An unfinished or failed restart blocks older evidence.
+    run = max(attempts, key=lambda r: r["id"])
     if run["head_sha"] != pr["head"] or run["status"] != "completed" or run["conclusion"] != "success":
-        problems.append("The metrics check must complete successfully on the current PR head.")
+        problems.append("The latest measurement attempt for this PR must complete successfully on the current head.")
         return report
     report["evidence"] = {
         "id": run["id"], "url": f"https://github.com/{policy.repository}/runs/{run['id']}",
@@ -195,6 +211,9 @@ def evaluate(api, policy: Policy, number: int, expected_merge: str | None = None
     if not target_matches:
         problems.append("Measurements refer to a different repository, PR, base, head, or tested merge commit.")
         return report
+    if expected_run_url is not None and evidence.run_url != expected_run_url:
+        problems.append("The latest measurement comes from a different CI run than the controller expected.")
+        return report
     if release_commit is not None:
         report.update(base=evidence.base, tested=evidence.tested)
         if evidence.artifacts.get("artifact") != artifact_sha256:
@@ -226,14 +245,14 @@ def review_body(report: dict) -> str:
     return "\n".join(lines)
 
 
-def decide(api, policy: Policy, number: int, *, approve=False, expected_merge=None) -> dict:
-    report = evaluate(api, policy, number, expected_merge)
+def decide(api, policy: Policy, number: int, *, approve=False, expected_merge=None, expected_run_url=None) -> dict:
+    report = evaluate(api, policy, number, expected_merge, expected_run_url=expected_run_url)
     if not approve or report["decision"] != "pass":
         return report
     body = review_body(report)
     exists = api.already_approved(policy.repository, number, report["head"], body)
     # Refresh the PR and check run after the retry lookup. GitHub pins the review to the head.
-    fresh = evaluate(api, policy, number, report["tested"])
+    fresh = evaluate(api, policy, number, report["tested"], expected_run_url=expected_run_url)
     if fresh["decision"] != "pass":
         return fresh
     if fresh != report:
@@ -246,11 +265,11 @@ def decide(api, policy: Policy, number: int, *, approve=False, expected_merge=No
     return {**fresh, "approval": "submitted"}
 
 
-def enforce(api, policy: Policy, number: int, expected_merge: str) -> dict:
+def enforce(api, policy: Policy, number: int, expected_merge: str, expected_run_url: str | None = None) -> dict:
     """Refresh the required status on the merge commit provided by the trusted controller."""
     api.gate_status(policy.repository, expected_merge, "pending", "Evaluating release measurements")
     try:
-        result = evaluate(api, policy, number, expected_merge)
+        result = evaluate(api, policy, number, expected_merge, expected_run_url=expected_run_url)
     except (ValueError, OSError, RecursionError):
         api.gate_status(policy.repository, expected_merge, "error", "Release evidence could not be verified")
         raise

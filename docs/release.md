@@ -12,7 +12,7 @@ Install the trusted build of check-this in the CI controller and deployment job.
 
 ## Run the trusted CI controller
 
-Serialize measurement and approval work per PR. Trigger a new attempt on changes to the head, base, policy, or test inputs. Use a unique immutable CI run URL for each attempt. Run the evaluator and the credentials from a trusted installation. Run candidate code in an isolated worker. Protect the test inventory, runner exit status, telemetry, and artifact handoff from changes by candidate code.
+Serialize measurement and approval work per PR. Trigger a new attempt on changes to the head, base, policy, or test inputs. Use a unique immutable CI run URL for each attempt. The gate uses only the newest attempt for the PR. An unfinished or failed newer attempt blocks evidence from earlier attempts. Several PRs can share a head commit. Each attempt records its PR number in the check run, so each PR uses only its own attempts. Run the evaluator and the credentials from a trusted installation. Run candidate code in an isolated worker. Protect the test inventory, runner exit status, telemetry, and artifact handoff from changes by candidate code.
 
 1. Obtain the repository, PR number, base SHA, head SHA, and current test merge SHA from the trusted CI event and GitHub. Open an attempt before starting tests. Save the returned numeric `check_id`.
 
@@ -34,11 +34,11 @@ Serialize measurement and approval work per PR. Trigger a new attempt on changes
      --extra-metrics "$EXTRA_METRICS" --artifact "$ARTIFACT" > evidence.json
    ```
 
-4. Refresh the required status. If it passes, submit the PR approval. Run `enforce` on failures too so the PR shows the block. Missing evidence, an open measurement attempt, a stale result, and a provider error all prevent approval.
+4. Refresh the required status. If it passes, submit the PR approval. Run `enforce` on failures too so the PR shows the block. Pass the run URL of the attempt that this controller started. If `begin` failed, the evidence comes from an earlier run, and `enforce` blocks. Missing evidence, an open measurement attempt, a stale result, and a provider error all prevent approval.
 
    ```sh
-   check-this enforce --policy "$POLICY" --pr "$PR" --expect-merge "$TESTED" &&
-     check-this approve --policy "$POLICY" --pr "$PR" --expect-merge "$TESTED"
+   check-this enforce --policy "$POLICY" --pr "$PR" --expect-merge "$TESTED" --expect-run-url "$RUN_URL" &&
+     check-this approve --policy "$POLICY" --pr "$PR" --expect-merge "$TESTED" --expect-run-url "$RUN_URL"
    ```
 
 5. Immediately before deployment, verify the merged PR commit and the downloaded artifact. For squash merges, the commit IDs can differ. The Git tree of the deployed commit must equal the Git tree CI tested. GitHub must still be able to return both commits. Retain the JSON decision beside the deployment record. A nonzero exit must block promotion.

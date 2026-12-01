@@ -21,7 +21,10 @@ def simulate_github(args):
     assert args[args.index("--hostname") + 1] == "github.com"
     payload = json.loads(Path(args[args.index("--input") + 1]).read_text()) if "--input" in args else None
     if args[:3] == ["api", "POST", prefix + "/check-runs"]:
-        result = {**payload, "id": 123 + len(state["runs"]), "app_id": 123456,
+        if state.get("fail_check_create"):
+            sys.exit("simulated GitHub outage")
+        state["next_id"] = state.get("next_id", 123) + 1
+        result = {**payload, "id": state["next_id"], "app_id": 123456,
                   "conclusion": None, "completed_at": None, "summary": None}
         state["runs"].append(result)
     elif args[:2] == ["api", "GET"] and args[2].startswith(prefix + "/check-runs/"):
@@ -36,12 +39,12 @@ def simulate_github(args):
         result = pr
     elif args[0] == "api" and args[1].startswith(prefix + "/commits/" + pr["head"] + "/check-runs?"):
         query = parse_qs(urlsplit(args[1]).query, strict_parsing=True)
-        assert query["filter"] == ["latest"]
+        assert query["filter"] == ["all"]
         assert "app_id" in query, "the trusted GitHub App ID must be requested"
         matching = [run for run in state["runs"]
                     if run["name"] == query["check_name"][0] and run["app_id"] == int(query["app_id"][0])]
-        latest = matching[-1:]
-        result = {"total_count": len(latest), "runs": latest}
+        size, page = int(query["per_page"][0]), int(query["page"][0])
+        result = {"total_count": len(matching), "runs": matching[(page - 1) * size:page * size]}
     elif args[:3] == ["api", "POST", "graphql"]:
         result = {"data": {"repository": {"pullRequest": {"viewerLatestReview": state["review"]}}}}
     elif args[:3] == ["pr", "review", "7"]:
@@ -148,7 +151,10 @@ class ReleaseLifecycleTests(unittest.TestCase):
         foreign = trusted | {"id": 9001, "app_id": 15368, "completed_at": later, "summary": "forged evidence"}
         renamed = trusted | {"id": 9002, "name": trusted["name"] + " other", "completed_at": later,
                              "summary": "other check evidence"}
-        state["runs"] += [foreign, renamed]
+        # A newer completed attempt for PR 8, which shares this head commit, must not replace PR 7's evidence.
+        other_pr = trusted | {"id": 9003, "external_id": "pr/8/" + "f" * 64, "completed_at": later,
+                              "summary": json.dumps({**evidence, "number": 8})}
+        state["runs"] += [foreign, renamed, other_pr]
         state_path.write_text(json.dumps(state))
         self.assertEqual(cli("gate", *target)["decision"], "pass")
         self.assertEqual(cli("verify-artifacts", "--evidence", "evidence.json", *inputs)["verified_artifacts"],
@@ -156,7 +162,8 @@ class ReleaseLifecycleTests(unittest.TestCase):
 
         self.assertEqual(cli("approve", *target)["approval"], "submitted")
         self.assertEqual(cli("approve", *target)["approval"], "already_approved")
-        self.assertEqual(cli("enforce", *target, "--expect-merge", tested)["decision"], "pass")
+        self.assertEqual(cli("enforce", *target, "--expect-merge", tested, "--expect-run-url", first)["decision"],
+                         "pass")
         state = json.loads(state_path.read_text())
         self.assertEqual(state["writes"], 1)
         self.assertEqual(state["statuses"], ["pending", "pending", "success"])
@@ -168,8 +175,22 @@ class ReleaseLifecycleTests(unittest.TestCase):
         self.assertEqual(state["statuses"][-1], "pending")
         self.assertEqual(state["writes"], 1)
         publish(second, new_id)
-        self.assertEqual(cli("enforce", *target, "--expect-merge", tested)["decision"], "pass")
+        self.assertEqual(cli("enforce", *target, "--expect-merge", tested, "--expect-run-url", second)["decision"],
+                         "pass")
         self.assertEqual(cli("approve", *target)["approval"], "submitted")
+
+        # A restart whose begin fails leaves no new attempt. Pinned to the new run, enforce blocks
+        # instead of accepting the previous run's evidence.
+        third = "https://ci.example.invalid/runs/46"
+        state = json.loads(state_path.read_text())
+        state["fail_check_create"] = True
+        state_path.write_text(json.dumps(state))
+        self.assertEqual(cli("begin", *candidate, "--run-url", third, code=2)["decision"], "error")
+        blocked = cli("enforce", *target, "--expect-merge", tested, "--expect-run-url", third, code=1)
+        self.assertIn("different CI run", " ".join(blocked["reasons"]))
+        state = json.loads(state_path.read_text())
+        self.assertEqual(state["statuses"][-2:], ["pending", "failure"])
+        state["fail_check_create"] = False
         state = json.loads(state_path.read_text())
         state["pr"].update(state="closed", merged=True, merge_commit=merged)
         state_path.write_text(json.dumps(state))

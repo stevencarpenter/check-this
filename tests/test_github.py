@@ -54,7 +54,8 @@ class GitHubTests(unittest.TestCase):
         self.assertEqual(self.github.runs(REPOSITORY, HEAD, name), [check])
         path = self.run.call_args.args[3]
         self.assertIn("check_name=release+%2F+verify+%26+publish", path)
-        self.assertIn("filter=latest", path)
+        self.assertIn("filter=all", path)
+        self.assertIn("page=1", path)
         args = self.run.call_args.args
         self.assertEqual(args[args.index("--hostname") + 1], "github.com")
         for wrong in [dict(name="other"), dict(head_sha=BASE), dict(app_id=True)]:
@@ -80,6 +81,27 @@ class GitHubTests(unittest.TestCase):
             with self.subTest(app_id=app_id), self.assertRaises(ValueError):
                 self.github.runs(REPOSITORY, HEAD, "tests", app_id)
         self.run.assert_not_called()
+
+    def test_check_runs_are_read_across_pages(self):
+        def check(n):
+            return dict(id=n, app_id=7, head_sha=HEAD, name="tests", external_id=f"pr/1/{n}", status="completed",
+                        conclusion="success", completed_at=None, summary=None, html_url="https://github.com")
+        pages = [encoded(dict(total_count=150, runs=[check(n) for n in range(100)])),
+                 encoded(dict(total_count=150, runs=[check(n) for n in range(100, 150)]))]
+        self.run.side_effect = pages
+        self.assertEqual([c["id"] for c in self.github.runs(REPOSITORY, HEAD, "tests", 7)], list(range(150)))
+        self.assertIn("page=2", self.run.call_args.args[3])
+        for second in [encoded(dict(total_count=151, runs=[check(n) for n in range(100, 150)])),
+                       encoded(dict(total_count=150, runs=[]))]:
+            self.run.side_effect = [pages[0], second]
+            with self.subTest(second=second), self.assertRaisesRegex(ValueError, "incomplete"):
+                self.github.runs(REPOSITORY, HEAD, "tests", 7)
+        self.run.side_effect = [encoded(dict(total_count=1001, runs=[check(n) for n in range(100)]))] * 10
+        with self.assertRaisesRegex(ValueError, "incomplete"):
+            self.github.runs(REPOSITORY, HEAD, "tests", 7)
+        self.run.side_effect = [encoded(dict(total_count=1, runs=[check(1) | {"external_id": 5}]))]
+        with self.assertRaisesRegex(ValueError, "external ID"):
+            self.github.runs(REPOSITORY, HEAD, "tests", 7)
 
     def test_check_list_must_be_complete(self):
         for value in [dict(total_count=101, runs=[]), {}, None]:
