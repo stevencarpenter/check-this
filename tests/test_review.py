@@ -1,11 +1,11 @@
 import os
 import unittest
+from importlib.metadata import version
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-from mcp import ClientSession, StdioServerParameters
-from mcp.client.stdio import stdio_client
+from mcp import Client, StdioServerParameters
 
 from check_this import server
 from fixture import build
@@ -20,8 +20,9 @@ class ReviewTests(unittest.IsolatedAsyncioTestCase):
         self.mcp = server(self.repo)
 
     async def call(self, name, **params):
-        _, result = await self.mcp.call_tool(name, params)
-        return result
+        result = await self.mcp.call_tool(name, params)
+        self.assertFalse(result.is_error, result.content)
+        return result.structured_content
 
     async def read(self, result, section=0, offset=0):
         return await self.call("review_read", snapshot=result["snapshot"], section=section, offset=offset)
@@ -82,12 +83,18 @@ class ReviewTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_stdio(self):
         exe = Path(os.sys.executable).with_name("check-this")
-        async with stdio_client(StdioServerParameters(command=str(exe), args=["--repo", str(self.repo)])) as streams:
-            async with ClientSession(*streams) as client:
-                await client.initialize()
-                result = await client.call_tool("review_git", {"kind": "commit"})
-                self.assertEqual(result.structuredContent["sections"], 2)
-                bad = await client.call_tool("review_git", {"kind": "commit", "head": "--help"})
-                self.assertTrue(bad.isError)
-                prompt = await client.get_prompt("code_review", {"target": "HEAD"})
-                self.assertIn("HEAD", prompt.messages[0].content.text)
+        transport = StdioServerParameters(command=str(exe), args=["--repo", str(self.repo)])
+        async with Client(transport) as client:
+            self.assertEqual(client.protocol_version, "2026-07-28")
+            self.assertEqual(client.server_info.version, version("check-this"))
+            result = await client.call_tool("review_git", {"kind": "commit"})
+            self.assertEqual(result.structured_content["sections"], 2)
+            bad = await client.call_tool("review_git", {"kind": "commit", "head": "--help"})
+            self.assertTrue(bad.is_error)
+            self.assertIn("git failed", bad.content[0].text)
+            prompt = await client.get_prompt("code_review", {"target": "HEAD"})
+            self.assertIn("HEAD", prompt.messages[0].content.text)
+        async with Client(transport, mode="legacy") as client:
+            self.assertEqual(client.protocol_version, "2025-11-25")
+            tools = await client.list_tools()
+            self.assertIn("review_git", [tool.name for tool in tools.tools])

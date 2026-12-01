@@ -4,7 +4,7 @@ Review Git changes through MCP and approve GitHub pull requests from measured CI
 
 ## Install
 
-Run `uv sync --locked` in this checkout. Use `uv run --locked check-this --help` to list commands. To install the CLI outside this checkout, build with `uv build` and install the generated wheel. Python 3.11 or later is required. GitHub operations use `gh-axi` and its authenticated `gh` dependency. The release commands target github.com.
+Run `uv sync --locked` in this checkout. Use `uv run --locked check-this --help` to list commands. To install the CLI outside this checkout, build with `uv build` and install the generated wheel. Builds use Python 3.15. The minimum runtime is Python 3.14, the system Python on Ubuntu 26.04 LTS. The stdio server supports MCP revision `2026-07-28`. GitHub operations use `gh-axi` and its authenticated `gh` dependency. The release commands target github.com.
 
 ## Production integration
 
