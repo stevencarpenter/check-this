@@ -1,0 +1,64 @@
+# check-this
+
+Review Git changes through MCP and approve GitHub pull requests from measured CI results. The CLI also checks the actual merged source and artifact before deployment. Model-generated findings are advisory. The approval decision reads the operator policy and authenticated GitHub evidence.
+
+## Install
+
+Run `uv sync --locked` in this checkout. Use `uv run --locked check-this --help` to list commands. To install the CLI outside this checkout, build with `uv build` and install the generated wheel. Python 3.11 or later is required. GitHub operations use `gh-axi` and its authenticated `gh` dependency. The release commands target github.com.
+
+## Production integration
+
+Follow the [release setup](docs/release.md) to connect a controlled CI runner, a dedicated GitHub App, branch protection, and your deployment job. The [example policy](examples/policy.json) shows integer thresholds. Replace its repository, App ID, and example thresholds with values for the service.
+
+| Operation | Result |
+| --- | --- |
+| `begin`, `publish` | Open a measurement attempt and publish its CI results. |
+| `gate` | Print each threshold, observed value, source, and reason for a block. |
+| `enforce`, `approve` | Update the required merge status and submit a head-pinned PR approval after a passing evaluation. |
+| `release` | Check fresh metrics, merged source tree, and deployment artifact SHA-256. |
+| `verify-artifacts` | Recompute the file-derived metrics and digests from retained reports. |
+
+The decision commands return exit code 0 on pass, 1 on policy block, and 2 on input or provider errors. A CI job must require exit code 0 to proceed.
+
+## Connect a host
+
+Add this entry to a stdio MCP client. Replace both paths with absolute paths. The first path selects this installation. The second selects the checkout to review. Use a trusted local checkout with Git and uv installed.
+
+```json
+{
+  "mcpServers": {
+    "check-this": {
+      "command": "uv",
+      "args": ["run", "--locked", "--directory", "/path/to/check-this", "check-this", "--repo", "/path/to/checkout"]
+    }
+  }
+}
+```
+
+To enable `gate_pr` and `approve_pr`, append `"--policy", "/absolute/path/to/trusted-policy.json"` to the launch arguments. The operator selects the repository and thresholds at startup. MCP callers supply the PR number.
+
+Ask the host to **review my current branch against main with check-this**. For clients that expose MCP prompts, select `code_review`, enter the target, and supply the intended behavior if known.
+
+| Target | Tool and example arguments |
+| --- | --- |
+| Single commit, including a root or merge commit | `review_git {"kind":"commit","head":"HEAD"}` compares the first parent. |
+| Feature branch | `review_git {"kind":"branch","base":"main","head":"topic"}` compares from the merge base. |
+| Two exact revisions | `review_git {"kind":"range","base":"v1","head":"v2"}` compares the endpoints. |
+| Index or tracked working changes | `review_git {"kind":"staged"}` or `review_git {"kind":"unstaged"}`. Untracked files require a supplied patch. |
+| GitHub pull request | `review_pr {"repository":"owner/repo","number":42}` requires gh-axi on the server PATH and GitHub read access. |
+| Change from another provider | Pass unified diff text to `review_patch`. |
+
+## Review evidence
+
+1. Open the change and retain its snapshot ID. Local commit comparisons also return the exact base and head commit IDs.
+2. Call `review_files` to enumerate the snapshot. Call `review_read` on each relevant section. Follow each tool's `next_offset` until it returns null.
+3. Use `review_search` to find a changed symbol's callers and tests in a local commit. Use `review_source` at that same commit to inspect the contract. For PRs and supplied patches, use a matching local revision or the host's provider tools for surrounding source.
+4. Report introduced defects with the trigger, effect, and changed line. State which behavior or files the evidence did not cover.
+
+Each process retains the four most recently opened distinct snapshots. A snapshot can contain up to 8 MiB of UTF-8 text. Reopen an evicted snapshot to read it again. A Git binary diff supplies metadata only. Plain unified diffs without Git file headers appear as a single section. The MCP host receives each page it requests.
+
+## Verify
+
+Run `uv run --locked python -m unittest discover -s tests -v` for the Git fixture, pagination, adapter, and stdio checks.
+
+To evaluate a host model, create an empty directory and run `uv run --locked python tests/fixture.py /path/to/empty-directory`. Connect the server to that directory. Ask the questions in `tests/evaluation.xml` in fresh sessions. Keep the expected answers out of the model's context. Record exact matches and inspect the cited evidence for each answer.

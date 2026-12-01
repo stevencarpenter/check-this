@@ -1,0 +1,61 @@
+# Enforce a measured release policy
+
+Install the trusted build of check-this in the CI controller and deployment job. Keep the executable and operator policy outside the candidate checkout. The examples use the installed `check-this` command.
+
+## Configure the decision
+
+1. Copy `examples/policy.json` into operator-controlled configuration. Set the target repository and branch. Set `app_id` to the numeric ID of a dedicated metrics GitHub App.
+2. Define thresholds for the service's production failure modes. Each integer metric has one inclusive minimum or maximum. The gate requires at least one passing test, zero failed tests, and a zero test-process exit code. The sample also requires zero skipped tests, at least 90% line coverage, and zero failed critical journeys. The coverage and freshness settings are examples. Calibrate them against known incidents and clean changes.
+3. Install the metrics App on the target repository with checks write, commit statuses write, and read access to the relevant repository and PR. Give the approval identity pull requests write and access to read the evidence. The approver must be eligible to review the PR. Keep write credentials in the trusted controller.
+4. Require the `check-this/release` status from the trusted App on the production branch. Enable up-to-date checks, required reviews, and dismissal of stale approvals. Restrict bypasses. The `check-this/metrics` check reports collection success even when measurements fail policy. The required release status carries the policy outcome. [GitHub protected branches](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-protected-branches/about-protected-branches)
+5. Require the deployment job to run `release` before promotion. Give that job read access to the repository, checks, and retained artifact. Promote the exact verified bytes by digest. Keep this job and its deployment credentials outside PR control.
+
+## Run the trusted CI controller
+
+Serialize measurement and approval work per PR. Trigger a new attempt on changes to the head, base, policy, or test inputs. Use a unique immutable CI run URL for each attempt. Run the evaluator and the credentials from a trusted installation. Run candidate code in an isolated worker. Protect the test inventory, runner exit status, telemetry, and artifact handoff from changes by candidate code.
+
+1. Obtain the repository, PR number, base SHA, head SHA, and current test merge SHA from the trusted CI event and GitHub. Open an attempt before starting tests. Save the returned numeric `check_id`.
+
+   ```sh
+   check-this begin --repository "$REPOSITORY" --number "$PR" \
+     --base "$BASE" --head "$HEAD_SHA" --tested "$TESTED" --run-url "$RUN_URL"
+   ```
+
+2. Build the test merge and run the service checks against the deployable artifact. Retain the artifact, JUnit XML, Cobertura XML, and any additional integer metrics under that immutable run. Capture the actual runner exit code, including on failure, and its completion time. Recover the files by run identity in the trusted publisher. For example, a critical journey suite can produce `{"critical_journey_failures": 0}`. Set that value from the executed suite.
+
+3. Publish the result under the dedicated App identity. The checkout must contain the tested merge and its base and head parents in that order. The publisher recomputes testcase counts, validates coverage totals against individual source lines, and records SHA-256 digests.
+
+   ```sh
+   check-this publish --repository "$REPOSITORY" --number "$PR" \
+     --base "$BASE" --head "$HEAD_SHA" --tested "$TESTED" --checkout "$MERGE_CHECKOUT" \
+     --check-id "$CHECK_ID" --run-url "$RUN_URL" --measured-at "$TEST_FINISHED_AT" \
+     --test-exit "$TEST_EXIT" --junit "$JUNIT" --coverage "$COVERAGE" \
+     --extra-metrics "$EXTRA_METRICS" --artifact "$ARTIFACT" > evidence.json
+   ```
+
+4. Refresh the required status. If it passes, submit the PR approval. Run `enforce` on failures too so the PR shows the block. Missing evidence, an open measurement attempt, a stale result, and a provider error all prevent approval.
+
+   ```sh
+   check-this enforce --policy "$POLICY" --pr "$PR" --expect-merge "$TESTED" &&
+     check-this approve --policy "$POLICY" --pr "$PR" --expect-merge "$TESTED"
+   ```
+
+5. Immediately before deployment, verify the merged PR commit and the downloaded artifact. For squash merges, the commit IDs can differ. The Git tree of the deployed commit must equal the Git tree CI tested. GitHub must still be able to return both commits. Retain the JSON decision beside the deployment record. A nonzero exit must block promotion.
+
+   ```sh
+   check-this release --policy "$POLICY" --pr "$PR" \
+     --commit "$DEPLOY_COMMIT" --artifact "$ARTIFACT"
+   ```
+
+## Inspect a decision
+
+Run `check-this gate --policy "$POLICY" --pr "$PR"` for a read-only pre-merge decision. The JSON identifies the policy digest, revisions, GitHub App, check run, original CI run, observed values, and failed requirements. The review body records the policy digest and threshold table. A retry checks the authenticated reviewer's latest review before submitting another approval.
+
+To reproduce the file-derived measurements, retrieve the original reports from the recorded CI run. Obtain the evidence envelope from the authenticated check summary or the decision's `evidence.measurement`. Use all the files recorded for that run.
+
+```sh
+check-this verify-artifacts --evidence evidence.json --junit "$JUNIT" \
+  --coverage "$COVERAGE" --extra-metrics "$EXTRA_METRICS" --artifact "$ARTIFACT"
+```
+
+The exit status and completion time come from the trusted runner. Additional metrics come from the supplied metrics file. The controller determines whether the tests cover the service's failure modes and whether the tested artifact produced those reports. Protect that association in the CI system. A PR approval records a point-in-time decision. GitHub binds it to the head commit. The predeployment command reevaluates evidence because the base, policy, check state, or evidence age can change afterward.

@@ -1,0 +1,42 @@
+<evaluation>
+  <qa_pair>
+    <question>Review candidate against main from their merge base. What HTTP status does submit(25, 75) return on candidate?</question>
+    <answer>429</answer>
+  </qa_pair>
+  <qa_pair>
+    <question>For the request submit(25, 75), what HTTP status did the common ancestor of main and candidate return?</question>
+    <answer>202</answer>
+  </qa_pair>
+  <qa_pair>
+    <question>At candidate, what is the largest integer request that submit accepts when usage is 25?</question>
+    <answer>74</answer>
+  </qa_pair>
+  <qa_pair>
+    <question>At the base of candidate's branch diff against main, what is the largest integer request that submit accepts when usage is 25?</question>
+    <answer>75</answer>
+  </qa_pair>
+  <qa_pair>
+    <question>Which unchanged caller file maps the outcome of the modified predicate on candidate to an HTTP status?</question>
+    <answer>service.py</answer>
+  </qa_pair>
+  <qa_pair>
+    <question>Review the comparison changed on candidate. Which new-side line number in quota.py changes the result at the limit?</question>
+    <answer>2</answer>
+  </qa_pair>
+  <qa_pair>
+    <question>Compare the new test with the rejecting boundary in candidate. By how many units is the tested total below the first newly rejected total?</question>
+    <answer>1</answer>
+  </qa_pair>
+  <qa_pair>
+    <question>Compare the candidate branch review to an endpoint review from main to candidate. Which file appears only in the endpoint diff?</question>
+    <answer>service.py</answer>
+  </qa_pair>
+  <qa_pair>
+    <question>Review main after it diverged from candidate. If usage is 25, what is the largest integer request accepted by main?</question>
+    <answer>95</answer>
+  </qa_pair>
+  <qa_pair>
+    <question>Which test function added on candidate would pass with both versions of the changed predicate?</question>
+    <answer>test_under_limit</answer>
+  </qa_pair>
+</evaluation>

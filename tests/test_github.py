@@ -1,0 +1,139 @@
+import base64
+import json
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from check_this.github import GitHub
+
+HEAD = "b" * 40
+BASE = "a" * 40
+REPOSITORY = "org/repo"
+BODY = "Verified evidence\n\nRun 42 passed."
+
+
+def encoded(value):
+    return base64.b64encode(json.dumps(value).encode()).decode() + "\n"
+
+
+class GitHubTests(unittest.TestCase):
+    def setUp(self):
+        self.directory = Path.cwd()
+        self.github = GitHub(self.directory)
+        patcher = patch("check_this.github.run")
+        self.run = patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_pull_matches_base_repository_and_number(self):
+        data = dict(repository=REPOSITORY, number=12, branch="main", head=HEAD, base=BASE,
+                    state="open", draft=False, merged=False, mergeable=True, merge_commit="d" * 40)
+        self.run.return_value = encoded(data)
+        self.assertEqual(self.github.pull(REPOSITORY, 12), data)
+        with self.assertRaisesRegex(ValueError, "different PR number"):
+            self.github.pull(REPOSITORY, 11)
+        with self.assertRaisesRegex(ValueError, "different PR repository"):
+            self.github.pull("other/repo", 12)
+
+    def test_target_parameters_validated_before_invocation(self):
+        for target in ["org/..", "../repo", "-R owner/repo", "org/path/repo", "org/repo?token"]:
+            with self.subTest(target=target), self.assertRaises(ValueError):
+                self.github.approve(target, 2, HEAD, BODY)
+        for number in [-2, "12", True]:
+            with self.subTest(number=number), self.assertRaises(ValueError):
+                self.github.approve(REPOSITORY, number, HEAD, BODY)
+        with self.assertRaisesRegex(ValueError, "commit SHA"):
+            self.github.approve(REPOSITORY, 1, "HEAD", BODY)
+        self.run.assert_not_called()
+
+    def test_check_name_is_url_encoded_and_results_bound(self):
+        name = "release / verify & publish"
+        check = dict(id=10, app_id=7, head_sha=HEAD, name=name, status="in_progress",
+                     conclusion=None, completed_at=None, summary=None, html_url="https://github.com")
+        self.run.return_value = encoded(dict(total_count=1, runs=[check]))
+        self.assertEqual(self.github.runs(REPOSITORY, HEAD, name), [check])
+        path = self.run.call_args.args[3]
+        self.assertIn("check_name=release+%2F+verify+%26+publish", path)
+        self.assertIn("filter=latest", path)
+        args = self.run.call_args.args
+        self.assertEqual(args[args.index("--hostname") + 1], "github.com")
+        for wrong in [dict(name="other"), dict(head_sha=BASE), dict(app_id=True)]:
+            self.run.return_value = encoded(dict(total_count=1, runs=[check | wrong]))
+            with self.subTest(wrong=wrong), self.assertRaises(ValueError):
+                self.github.runs(REPOSITORY, HEAD, name)
+
+    def test_check_list_must_be_complete(self):
+        for value in [dict(total_count=101, runs=[]), {}, None]:
+            self.run.return_value = encoded(value)
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                self.github.runs(REPOSITORY, HEAD, "tests")
+
+    def test_invalid_encoding_and_json_fail_closed(self):
+        for raw in ["not base64!", base64.b64encode(b"not json").decode(),
+                    base64.b64encode(b'{"name":1,"name":2}').decode()]:
+            self.run.return_value = raw
+            with self.subTest(raw=raw), self.assertRaisesRegex(ValueError, "invalid JSON"):
+                self.github.pull(REPOSITORY, 1)
+
+    def test_idempotency_uses_viewers_current_review_and_exact_evidence(self):
+        approved = dict(state="APPROVED", body=BODY, commit={"oid": HEAD})
+        for review, expected in [
+            (approved, True), (approved | {"state": "DISMISSED"}, False),
+            (approved | {"commit": {"oid": BASE}}, False),
+            (approved | {"body": BODY + "different evidence"}, False), (None, False),
+        ]:
+            pr = {"viewerLatestReview": review}
+            self.run.return_value = encoded({"data": {"repository": {"pullRequest": pr}}})
+            with self.subTest(review=review):
+                self.assertEqual(self.github.already_approved(REPOSITORY, 1, HEAD, BODY), expected)
+        self.assertIn("viewerLatestReview", " ".join(self.run.call_args.args[1:]))
+        self.run.return_value = encoded({"data": {"repository": None}})
+        with self.assertRaisesRegex(ValueError, "incomplete review state"):
+            self.github.already_approved(REPOSITORY, 1, HEAD, BODY)
+
+    def test_approval_pins_commit_and_keeps_exact_body(self):
+        files = []
+        def capture(cwd, *args):
+            self.assertEqual(cwd, self.directory)
+            self.assertEqual(args[:-1], ("gh-axi", "pr", "review", "12", "-R", REPOSITORY,
+                                        "--hostname", "github.com", "--approve", "--match-head-commit",
+                                        HEAD, "--body-file"))
+            files.append(Path(args[-1]))
+            self.assertEqual(files[0].read_text(), BODY)
+        self.run.side_effect = capture
+        self.github.approve(REPOSITORY, 12, HEAD, BODY)
+        self.assertFalse(files[0].exists())
+
+    def test_gate_status_pins_host_context_and_revision(self):
+        description = "100% release results " * 15
+        expected = {"state": "success", "context": "check-this/release", "description": description[:140]}
+
+        def capture(cwd, *args):
+            self.assertEqual(cwd, self.directory)
+            self.assertEqual(args[:5], ("gh-axi", "api", "POST", f"/repos/org/repo/statuses/{HEAD}", "--input"))
+            self.assertEqual(args[6:8], ("--hostname", "github.com"))
+            self.assertEqual(json.loads(Path(args[5]).read_text()), expected)
+            return encoded(expected)
+
+        self.run.side_effect = capture
+        self.github.gate_status(REPOSITORY, HEAD, "success", description)
+
+    def test_gate_status_rejects_invalid_target_or_state(self):
+        for target in [("org/..", HEAD, "failure"), (REPOSITORY, "topic", "pending"),
+                       (REPOSITORY, HEAD, "skipped")]:
+            with self.subTest(target=target), self.assertRaises(ValueError):
+                self.github.gate_status(*target, "Result")
+        self.run.assert_not_called()
+
+    def test_gate_status_requires_acknowledgement(self):
+        self.run.return_value = encoded({"state": "success", "context": "other", "description": "Passed"})
+        with self.assertRaisesRegex(ValueError, "did not confirm"):
+            self.github.gate_status(REPOSITORY, HEAD, "success", "Passed")
+
+    def test_tree_binds_commit_and_validates_full_tree_sha(self):
+        self.run.return_value = encoded({"sha": HEAD, "tree": BASE})
+        self.assertEqual(self.github.tree(REPOSITORY, HEAD), BASE)
+        self.assertEqual(self.run.call_args.args[3], f"/repos/org/repo/git/commits/{HEAD}")
+        for data in [{"sha": BASE, "tree": BASE}, {"sha": HEAD, "tree": None}]:
+            self.run.return_value = encoded(data)
+            with self.subTest(data=data), self.assertRaises(ValueError):
+                self.github.tree(REPOSITORY, HEAD)
