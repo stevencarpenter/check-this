@@ -10,8 +10,8 @@ from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-SHA = re.compile(r"[0-9a-f]{40}\Z")
-Commit = Annotated[str, Field(pattern=r"^[0-9a-f]{40}$")]
+SHA = re.compile(r"^(?:[0-9a-f]{64}|[0-9a-f]{40})$")
+Commit = Annotated[str, Field(pattern=SHA.pattern)]
 Metric = Annotated[str, Field(pattern=r"^[a-z][a-z0-9_]{0,63}$")]
 Count = Annotated[int, Field(ge=0, le=2**53 - 1)]
 

@@ -1,6 +1,6 @@
 # Enforce a measured release policy
 
-Install the trusted build of check-this in the CI controller and deployment job. Keep the executable and operator policy outside the candidate checkout. The examples use the installed `check-this` command.
+Install the trusted build of check-this in the CI controller and deployment job. Keep the executable and operator policy outside the candidate checkout. The examples use the installed `check-this` command. Supply full lowercase Git object IDs: 64 hexadecimal characters for SHA-256 repositories or 40 for SHA-1.
 
 ## Configure the decision
 

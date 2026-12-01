@@ -8,7 +8,7 @@ from tempfile import TemporaryDirectory
 from urllib.parse import urlencode
 
 from . import run
-from .gate import strict_json
+from .gate import SHA, strict_json
 
 
 def _repository(name: str) -> str:
@@ -26,7 +26,7 @@ def _number(number: int) -> int:
 
 
 def _sha(value: object) -> str:
-    if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{40}", value):
+    if not isinstance(value, str) or not SHA.fullmatch(value):
         raise ValueError("Expected a full GitHub commit SHA.")
     return value
 

@@ -83,7 +83,7 @@ class ReleaseLifecycleTests(unittest.TestCase):
             self.assertEqual(result.returncode, code, result.stdout + result.stderr)
             return json.loads(result.stdout)
 
-        git("init", "-b", "main")
+        git("init", "--object-format=sha256", "-b", "main")
         git("config", "user.name", "Fixture")
         git("config", "user.email", "fixture@example.invalid")
         git("commit", "--allow-empty", "-m", "Initial version")

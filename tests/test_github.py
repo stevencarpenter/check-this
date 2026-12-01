@@ -41,8 +41,9 @@ class GitHubTests(unittest.TestCase):
         for number in [-2, "12", True]:
             with self.subTest(number=number), self.assertRaises(ValueError):
                 self.github.approve(REPOSITORY, number, HEAD, BODY)
-        with self.assertRaisesRegex(ValueError, "commit SHA"):
-            self.github.approve(REPOSITORY, 1, "HEAD", BODY)
+        for invalid in ["HEAD", "a" * 39, "a" * 41, "a" * 63, "a" * 65, "g" * 64, "a" * 64 + "\n"]:
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "commit SHA"):
+                self.github.approve(REPOSITORY, 1, invalid, BODY)
         self.run.assert_not_called()
 
     def test_check_name_is_url_encoded_and_results_bound(self):
