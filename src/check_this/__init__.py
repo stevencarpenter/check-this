@@ -23,7 +23,7 @@ from pydantic import Field
 
 LIMIT = 8 * 1024 * 1024
 PAGE = 16000
-GIT_MINIMUM = (2, 40)  # --attr-source
+GIT_MINIMUM = (2, 41)  # --attr-source
 TIMEOUT = 60
 Kind = Literal["commit", "branch", "range", "staged", "unstaged"]
 Index = Annotated[int, Field(ge=0)]
@@ -41,6 +41,7 @@ authorization, and whether tests distinguish the new behavior from the old behav
 When a result has invalid_utf8 true, \\xNN marks a byte that is not valid UTF-8.
 Git treats a file with a NUL byte as binary, even when the rest is text. For each section with
 binary true and each path in binary_files, read the file with review_source, which shows NUL as \\x00.
+Follow next_binary_offset in review_search and next_line with next_column in review_source until null.
 Report introduced defects with a concrete trigger, impact, path and line, and a minimal
 fix. Rank by impact. Separate verified findings from questions. State which files,
 binary contents, dependencies, or runtime behavior you could not verify. If there are
@@ -263,11 +264,12 @@ def server(repo: Path, policy_path: Path | None = None) -> MCPServer:
 
     @tool(LOCAL)
     def review_search(revision: str, literal: Annotated[str, Field(min_length=1, max_length=500)],
-                      offset: Index = 0) -> dict[str, Any]:
+                      offset: Index = 0, binary_offset: Index = 0) -> dict[str, Any]:
         """Find a literal in tracked text at a local commit. Returns path, line, and text records.
         Each path is the verbatim repository-relative path that review_source accepts.
         Continue at next_offset (a match index). Use a returned commit ID to pin later calls.
         binary_files lists files that match but that Git treats as binary. Read them with review_source.
+        Continue the binary_files list at next_binary_offset.
         """
         if "\n" in literal or "\x00" in literal:
             raise ValueError("Supply a single-line search string.")
@@ -302,19 +304,21 @@ def server(repo: Path, policy_path: Path | None = None) -> MCPServer:
         if not all(path.startswith(prefix) for path in binary):
             raise ValueError("git grep returned output in an unexpected format.")
         binary_files = []
-        for path in binary[:200]:
+        for path in binary[binary_offset:binary_offset + 200]:
             name, bad_name = decode(path.removeprefix(prefix))
             binary_files.append(name)
             escaped = escaped or bad_name
         result = {"revision": sha, "matches": matches, "binary_files": binary_files,
-                  "next_offset": end if end < len(records) else None, "invalid_utf8": escaped}
-        if len(binary) > 200:
-            result["binary_files_truncated"] = True
+                  "next_offset": end if end < len(records) else None,
+                  "next_binary_offset": binary_offset + 200 if binary_offset + 200 < len(binary) else None,
+                  "invalid_utf8": escaped}
         return result
 
     @tool(LOCAL)
-    def review_source(revision: str, path: str, start_line: Annotated[int, Field(ge=1)] = 1) -> dict[str, Any]:
-        """Read a local committed blob by repository-relative path, starting at a 1-based line.
+    def review_source(revision: str, path: str, start_line: Annotated[int, Field(ge=1)] = 1,
+                      start_column: Annotated[int, Field(ge=1)] = 1) -> dict[str, Any]:
+        """Read a local committed blob by repository-relative path, starting at a 1-based line and column.
+        A line longer than the page continues at next_line and next_column.
         A blob with a NUL byte returns binary true, and each NUL byte appears as \\x00.
         """
         sha = commit(repo, revision)
@@ -327,20 +331,28 @@ def server(repo: Path, policy_path: Path | None = None) -> MCPServer:
         lines = blob.split("\n")
         if lines[-1] == "":
             lines.pop()
+        window = lines[start_line - 1:start_line - 1 + 100]
+        if window:
+            if start_column > len(window[0]) + 1:
+                raise ValueError("start_column is past the end of the line.")
+            window[0] = window[0][start_column - 1:]
+        elif start_column > 1:
+            raise ValueError("start_column is past the end of the line.")
+        result = {"revision": sha, "start_line": start_line, "start_column": start_column,
+                  "invalid_utf8": escaped, "binary": binary}
+        if window and len(window[0]) > PAGE:
+            return {**result, "text": window[0][:PAGE], "next_line": start_line,
+                    "next_column": start_column + PAGE}
         selected = []
         length = 0
-        for line in lines[start_line - 1:start_line - 1 + 100]:
+        for line in window:
             if length + len(line) > PAGE:
-                if not selected:
-                    raise ValueError("Source line exceeds the 16000 character page limit.")
                 break
             selected.append(line)
             length += len(line) + 1
-        text = "\n".join(selected)
         next_line = start_line + len(selected)
-        return {"revision": sha, "start_line": start_line, "text": text,
-                "next_line": next_line if next_line <= len(lines) else None, "invalid_utf8": escaped,
-                "binary": binary}
+        return {**result, "text": "\n".join(selected),
+                "next_line": next_line if next_line <= len(lines) else None, "next_column": 1}
 
     @mcp.prompt()
     def code_review(target: str, intent: str = "") -> str:

@@ -109,9 +109,31 @@ class MetricsTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "skipped count"):
                         metrics.collect(self.junit, self.cover)
 
-    def test_disabled_attribute_is_not_compared(self):
-        self.junit.write_text('<testsuite tests="1" disabled="5"><testcase name="a"/></testsuite>')
+    def test_disabled_attribute_is_bounded_by_tests(self):
+        self.junit.write_text('<testsuite tests="1" disabled="1"><testcase name="a"/></testsuite>')
         self.assertEqual(metrics.collect(self.junit, self.cover)["tests_passed"], 1)
+        self.junit.write_text('<testsuite tests="1" disabled="5"><testcase name="a"/></testsuite>')
+        with self.assertRaisesRegex(ValueError, "disabled count"):
+            metrics.collect(self.junit, self.cover)
+
+    def test_cobertura_method_lines_match_class_lines(self):
+        def report(method_line, files=("m.c",), valid=1):
+            classes = "".join(f'<class filename="{f}"><methods><method name="main"><lines>{method_line}</lines></method>'
+                              f'</methods><lines><line number="1" hits="1"/></lines></class>' for f in files)
+            return (f'<coverage lines-covered="{valid}" lines-valid="{valid}"><packages><package><classes>{classes}'
+                    '</classes></package></packages></coverage>')
+        for method_line in ('<line number="2" hits="0"/>', '<line number="1" hits="0"/>'):
+            with self.subTest(method_line=method_line):
+                self.cover.write_text(report(method_line))
+                with self.assertRaisesRegex(ValueError, "method lines"):
+                    metrics.collect(self.junit, self.cover)
+        self.cover.write_text(report('<line number="1" hits="3"/>', files=("a.py", " a.py"), valid=2))
+        self.assertEqual(metrics.collect(self.junit, self.cover)["line_coverage_bp"], 10000)
+
+    def test_unknown_encoding_is_invalid_input(self):
+        self.junit.write_bytes(b'<?xml version="1.0" encoding="no-such-codec"?><testsuite/>')
+        with self.assertRaisesRegex(ValueError, "encoding"):
+            metrics.collect(self.junit, self.cover)
 
     def test_deeply_nested_report_is_rejected(self):
         depth = metrics.MAX_XML_DEPTH + 1

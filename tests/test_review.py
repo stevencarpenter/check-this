@@ -156,6 +156,28 @@ class ReviewTests(unittest.IsolatedAsyncioTestCase):
         plain = await self.call("review_source", revision="HEAD", path="quota.py")
         self.assertFalse(plain["binary"])
 
+    async def test_binary_search_results_continue(self):
+        for i in range(201):
+            (self.repo / f"b{i:03}.bin").write_bytes(b"needle\0")
+        subprocess.run(["git", "add", "."], cwd=self.repo, check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "Add binary files"], cwd=self.repo, check=True, capture_output=True)
+        first = await self.call("review_search", revision="HEAD", literal="needle")
+        self.assertEqual((len(first["binary_files"]), first["next_binary_offset"]), (200, 200))
+        rest = await self.call("review_search", revision="HEAD", literal="needle", binary_offset=200)
+        self.assertEqual((rest["binary_files"], rest["next_binary_offset"]), (["b200.bin"], None))
+
+    async def test_long_line_continues_by_column(self):
+        line = "x" * 16000 + "yz"
+        (self.repo / "wide.py").write_text(line + "\nnext\n")
+        subprocess.run(["git", "add", "wide.py"], cwd=self.repo, check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "Add a long line"], cwd=self.repo, check=True, capture_output=True)
+        first = await self.call("review_source", revision="HEAD", path="wide.py")
+        self.assertEqual((first["text"], first["next_line"], first["next_column"]), ("x" * 16000, 1, 16001))
+        rest = await self.call("review_source", revision="HEAD", path="wide.py", start_column=16001)
+        self.assertEqual((rest["text"], rest["next_line"]), ("yz\nnext", None))
+        with self.assertRaisesRegex(Exception, "past the end of the line"):
+            await self.mcp.call_tool("review_source", {"revision": "HEAD", "path": "wide.py", "start_column": 16004})
+
     def test_output_stops_the_command_at_the_size_limit(self):
         started = time.monotonic()
         with self.assertRaisesRegex(ValueError, "size limit"):
@@ -163,10 +185,10 @@ class ReviewTests(unittest.IsolatedAsyncioTestCase):
         self.assertLess(time.monotonic() - started, 10)
 
     def test_old_git_is_rejected_at_startup(self):
-        with patch("check_this.run", return_value="git version 2.39.5 (Apple Git-154)\n"):
-            with self.assertRaisesRegex(ValueError, "Git 2.40 or newer"):
+        with patch("check_this.run", return_value="git version 2.40.4 (Apple Git-154)\n"):
+            with self.assertRaisesRegex(ValueError, "Git 2.41 or newer"):
                 server(self.repo)
-        with patch("check_this.run", return_value="git version 2.40.0\n"):
+        with patch("check_this.run", return_value="git version 2.41.0\n"):
             server(self.repo)
 
     async def test_commit_base_uses_git_parent_list(self):

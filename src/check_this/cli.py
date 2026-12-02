@@ -32,6 +32,7 @@ def main() -> None:
     release.add_argument("--pr", type=int, required=True)
     release.add_argument("--commit", required=True, help="Full deployed GitHub merge or squash commit SHA")
     release.add_argument("--artifact", required=True, type=Path, help="File from the tested CI run")
+    release.add_argument("--expect-run-url", metavar="URL", required=True, help="Require evidence from the CI run that built the artifact")
     add_commands(sub)
     args = parser.parse_args()
     repo = args.repo.resolve()
@@ -49,13 +50,15 @@ def main() -> None:
         policy = Policy.load(args.policy)
         if args.command == "release":
             from .metrics import file_sha256
-            result = evaluate(api, policy, args.pr, release_commit=args.commit, artifact_sha256=file_sha256(args.artifact))
+            result = evaluate(api, policy, args.pr, release_commit=args.commit, artifact_sha256=file_sha256(args.artifact),
+                              expected_run_url=args.expect_run_url)
         elif args.command == "enforce":
             result = enforce(api, policy, args.pr, args.expect_merge, args.expect_run_url)
         else:
             result = decide(api, policy, args.pr, approve=args.command == "approve", expected_merge=args.expect_merge,
                             expected_run_url=args.expect_run_url)
-    except (OSError, ValueError) as exc:
+    # RecursionError: deeply nested JSON. LookupError: unknown XML encoding.
+    except (OSError, ValueError, RecursionError, LookupError) as exc:
         print(json.dumps({"decision": "error", "reason": str(exc)}, ensure_ascii=True), file=sys.stderr if args.command is None else sys.stdout)
         raise SystemExit(2) from None
     print(json.dumps(result, indent=2))

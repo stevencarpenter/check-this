@@ -102,6 +102,8 @@ def _report(data: bytes, path: Path, doctype_root: str | None = None) -> ET.Elem
         return ET.fromstring(_without_doctype(data, doctype_root), parser=ET.XMLParser(target=_NoDoctype()))
     except ET.ParseError as exc:
         raise ValueError(f"Invalid XML in {path}.") from exc
+    except LookupError as exc:
+        raise ValueError(f"Unsupported XML encoding in {path}.") from exc
 
 
 def _uint(node: ET.Element, attribute: str) -> int:
@@ -147,7 +149,9 @@ def _junit(node: ET.Element, depth: int = 0) -> dict[str, int]:
                 counts[_TOTALS[outcome]] += 1
         elif child.tag not in {"properties", "system-err", "system-out"}:
             raise ValueError("Unsupported JUnit suite element.")
-    # The disabled attribute is not compared. Some producers count disabled tests in skipped.
+    # Producers differ on whether skipped includes disabled tests, so disabled is only bounded.
+    if "disabled" in node.attrib and _uint(node, "disabled") > counts["tests"]:
+        raise ValueError("JUnit suite disabled count exceeds its tests.")
     for key in ("tests", "failures", "errors"):
         if key in node.attrib and _uint(node, key) != counts[key]:
             raise ValueError(f"JUnit suite {key} count disagrees with testcase results.")
@@ -165,15 +169,22 @@ def _coverage(root: ET.Element) -> int:
         raise ValueError("Invalid Cobertura covered or valid line count.")
     lines: dict[tuple[str, int], bool] = {}
     for cls in root.findall("./packages/package/classes/class"):
-        filename = cls.get("filename", "").strip()
-        if not filename:
+        filename = cls.get("filename", "")
+        if not filename.strip():
             raise ValueError("Cobertura class is missing its source filename.")
+        own: dict[int, bool] = {}
         for line in cls.findall("./lines/line"):
             number = _uint(line, "number")
             if number < 1:
                 raise ValueError("Cobertura line numbers start at one.")
+            own[number] = own.get(number, False) or _uint(line, "hits") > 0
+        # Method lines repeat class lines. A method line that the class omits or reports
+        # differently would be left out of the totals.
+        for line in cls.findall("./methods/method/lines/line"):
+            if own.get(_uint(line, "number")) != (_uint(line, "hits") > 0):
+                raise ValueError("Cobertura method lines disagree with their class lines.")
+        for number, hit in own.items():
             key = filename, number
-            hit = _uint(line, "hits") > 0
             lines[key] = lines.get(key, False) or hit
     if len(lines) != valid or sum(lines.values()) != covered:
         raise ValueError("Cobertura totals disagree with the reported source lines.")

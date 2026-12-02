@@ -195,7 +195,14 @@ class ReleaseLifecycleTests(unittest.TestCase):
         state["pr"].update(state="closed", merged=True, merge_commit=merged)
         state_path.write_text(json.dumps(state))
         deploy = ["release", *target, "--commit", merged, "--artifact", str(artifact)]
+        # The failed restart built no artifact. The deployment job pins the run that built its artifact.
+        stale = cli(*deploy, "--expect-run-url", third, code=1)
+        self.assertIn("different CI run", " ".join(stale["reasons"]))
+        deploy += ["--expect-run-url", second]
         self.assertEqual(cli(*deploy)["decision"], "pass")
+        nested = root / "nested.json"
+        nested.write_text("[" * 100_000 + "]" * 100_000)
+        self.assertEqual(cli("gate", "--policy", str(nested), "--pr", "7", code=2)["decision"], "error")
         artifact.write_text("different deployment\n")
         blocked = cli(*deploy, code=1)
         self.assertEqual(blocked["decision"], "block")

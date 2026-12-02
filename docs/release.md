@@ -34,18 +34,18 @@ Serialize measurement and approval work per PR. Trigger a new attempt on changes
      --extra-metrics "$EXTRA_METRICS" --artifact "$ARTIFACT" > evidence.json
    ```
 
-4. Refresh the required status. If it passes, submit the PR approval. Run `enforce` on failures too so the PR shows the block. Pass the run URL of the attempt that this controller started. If `begin` failed, the evidence comes from an earlier run, and `enforce` blocks. Missing evidence, an open measurement attempt, a stale result, and a provider error all prevent approval.
+4. Refresh the required status. If it passes, submit the PR approval. Run `enforce` on failures too so the PR shows the block. Pass the run URL of the attempt that this controller started. If `begin` failed, the evidence comes from an earlier run, and `enforce` blocks. Missing evidence, an open measurement attempt, a stale result, and a provider error all prevent approval. GitHub can retarget a PR after the final evaluation and before the approval is recorded. The `check-this/release` status on the tested merge stays the control for that case.
 
    ```sh
    check-this enforce --policy "$POLICY" --pr "$PR" --expect-merge "$TESTED" --expect-run-url "$RUN_URL" &&
      check-this approve --policy "$POLICY" --pr "$PR" --expect-merge "$TESTED" --expect-run-url "$RUN_URL"
    ```
 
-5. Immediately before deployment, verify the merged PR commit and the downloaded artifact. For squash merges, the commit IDs can differ. The Git tree of the deployed commit must equal the Git tree CI tested. GitHub must still be able to return both commits. Retain the JSON decision beside the deployment record. A nonzero exit must block promotion.
+5. Immediately before deployment, verify the merged PR commit and the downloaded artifact. Pass the run URL of the CI run that built the artifact. Evidence from any other run blocks. For squash merges, the commit IDs can differ. The Git tree of the deployed commit must equal the Git tree CI tested. `release` compares trees, not parents. A base change that leaves the tree unchanged, such as an empty commit, does not block. GitHub must still be able to return both commits. Retain the JSON decision beside the deployment record. A nonzero exit must block promotion.
 
    ```sh
    check-this release --policy "$POLICY" --pr "$PR" \
-     --commit "$DEPLOY_COMMIT" --artifact "$ARTIFACT"
+     --commit "$DEPLOY_COMMIT" --artifact "$ARTIFACT" --expect-run-url "$RUN_URL"
    ```
 
 ## Inspect a decision
