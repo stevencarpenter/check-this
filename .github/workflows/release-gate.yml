@@ -84,4 +84,5 @@ jobs:
           $CHECK_THIS publish "${target[@]}" --check-id "$check_id" --checkout merge \
             --measured-at "$MEASURED_AT" --test-exit "$TEST_EXIT" --junit measurement/junit.xml \
             --coverage measurement/coverage.xml --artifact "$ARTIFACT"
-          $CHECK_THIS enforce --policy "$policy" --pr "$PR" --expect-merge "$TESTED" --expect-run-url "$RUN_URL"
+          $CHECK_THIS enforce --policy "$policy" --pr "$PR" --expect-merge "$TESTED" --expect-run-url "$RUN_URL" \
+            --expect-head "$HEAD_SHA"

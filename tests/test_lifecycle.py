@@ -57,6 +57,10 @@ def simulate_github(args):
         assert payload["context"] == "check-this/release"
         state["statuses"].append(payload["state"])
         result = payload
+    elif args[:3] == ["api", "POST", prefix + "/statuses/" + pr["head"]]:
+        assert payload["context"] == "check-this/release"
+        state.setdefault("head_statuses", []).append(payload["state"])
+        result = payload
     elif args[0] == "api" and args[1].startswith(prefix + "/git/commits/"):
         sha = args[1].rsplit("/", 1)[1]
         result = {"sha": sha, "tree": state["trees"][sha]}
@@ -162,11 +166,14 @@ class ReleaseLifecycleTests(unittest.TestCase):
 
         self.assertEqual(cli("approve", *target)["approval"], "submitted")
         self.assertEqual(cli("approve", *target)["approval"], "already_approved")
-        self.assertEqual(cli("enforce", *target, "--expect-merge", tested, "--expect-run-url", first)["decision"],
+        self.assertEqual(cli("enforce", *target, "--expect-merge", tested, "--expect-run-url", first,
+                             "--expect-head", head)["decision"],
                          "pass")
         state = json.loads(state_path.read_text())
         self.assertEqual(state["writes"], 1)
         self.assertEqual(state["statuses"], ["pending", "pending", "success"])
+        # Branch protection reads the PR head, so the head carries the same result.
+        self.assertEqual(state["head_statuses"], ["pending", "pending", "success"])
 
         second = "https://ci.example.invalid/runs/45"
         new_id = begin(second)

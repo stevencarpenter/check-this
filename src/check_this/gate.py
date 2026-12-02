@@ -266,15 +266,27 @@ def decide(api, policy: Policy, number: int, *, approve=False, expected_merge=No
     return {**fresh, "approval": "submitted"}
 
 
-def enforce(api, policy: Policy, number: int, expected_merge: str, expected_run_url: str | None = None) -> dict:
-    """Refresh the required status on the merge commit provided by the trusted controller."""
-    api.gate_status(policy.repository, expected_merge, "pending", "Evaluating release measurements")
+def enforce(api, policy: Policy, number: int, expected_merge: str, expected_run_url: str | None = None,
+            expected_head: str | None = None) -> dict:
+    """Refresh the required status on the tested merge and on the measured PR head.
+
+    Branch protection reads statuses on the PR head, so the head carries the same result.
+    """
+    targets = [expected_merge] + ([expected_head] if expected_head and expected_head != expected_merge else [])
+
+    def status(state: str, description: str) -> None:
+        for sha in targets:
+            api.gate_status(policy.repository, sha, state, description[:140])
+
+    status("pending", "Evaluating release measurements")
     try:
         result = evaluate(api, policy, number, expected_merge, expected_run_url=expected_run_url)
     except (ValueError, OSError, RecursionError):
-        api.gate_status(policy.repository, expected_merge, "error", "Release evidence could not be verified")
+        status("error", "Release evidence could not be verified")
         raise
+    if expected_head is not None and result["head"] != expected_head:
+        result["decision"] = "block"
+        result["reasons"].append("The PR head differs from the head the controller measured.")
     passed = result["decision"] == "pass"
-    description = "Release measurements passed" if passed else result["reasons"][0]
-    api.gate_status(policy.repository, expected_merge, "success" if passed else "failure", description[:140])
+    status("success" if passed else "failure", "Release measurements passed" if passed else result["reasons"][0])
     return result
