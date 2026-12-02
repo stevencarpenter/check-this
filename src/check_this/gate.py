@@ -259,7 +259,8 @@ def decide(api, policy: Policy, number: int, *, approve=False, expected_merge=No
         fresh["decision"] = "block"
         fresh["reasons"].append("Evidence changed during approval. Retry with the current measurements.")
         return fresh
-    if exists:
+    # Check again: a maintainer can dismiss the approval during the refresh.
+    if exists and api.already_approved(policy.repository, number, report["head"], body):
         return {**fresh, "approval": "already_approved"}
     api.approve(policy.repository, number, report["head"], body)
     return {**fresh, "approval": "submitted"}

@@ -41,7 +41,7 @@ Serialize measurement and approval work per PR. Trigger a new attempt on changes
      check-this approve --policy "$POLICY" --pr "$PR" --expect-merge "$TESTED" --expect-run-url "$RUN_URL"
    ```
 
-5. Immediately before deployment, verify the merged PR commit and the downloaded artifact. Pass the run URL of the CI run that built the artifact. Evidence from any other run blocks. For squash merges, the commit IDs can differ. The Git tree of the deployed commit must equal the Git tree CI tested. `release` compares trees, not parents. A base change that leaves the tree unchanged, such as an empty commit, does not block. GitHub must still be able to return both commits. Retain the JSON decision beside the deployment record. A nonzero exit must block promotion.
+5. Immediately before deployment, verify the merged PR commit and the downloaded artifact. Pass the run URL of the last attempt that the controller started for the PR, not only the run that built the artifact. If that attempt failed, including a `begin` that failed, `release` blocks until CI measures the PR again. For squash merges, the commit IDs can differ. The Git tree of the deployed commit must equal the Git tree CI tested. `release` compares trees, not parents. A base change that leaves the tree unchanged, such as an empty commit, does not block. GitHub must still be able to return both commits. Retain the JSON decision beside the deployment record. A nonzero exit must block promotion.
 
    ```sh
    check-this release --policy "$POLICY" --pr "$PR" \

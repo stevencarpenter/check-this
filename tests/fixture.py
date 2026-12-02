@@ -15,6 +15,7 @@ def build(repo: Path) -> None:
     git("init", "-b", "main")
     git("config", "user.name", "Review Fixture")
     git("config", "user.email", "fixture@example.invalid")
+    git("config", "commit.gpgsign", "false")
 
     (repo / "quota.py").write_text(
         'def allowed(used, request, limit):\n    return used + request <= limit\n'

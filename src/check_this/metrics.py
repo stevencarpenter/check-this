@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import json
+import posixpath
 import re
 from datetime import datetime
 from pathlib import Path
@@ -149,9 +150,10 @@ def _junit(node: ET.Element, depth: int = 0) -> dict[str, int]:
                 counts[_TOTALS[outcome]] += 1
         elif child.tag not in {"properties", "system-err", "system-out"}:
             raise ValueError("Unsupported JUnit suite element.")
-    # Producers differ on whether skipped includes disabled tests, so disabled is only bounded.
-    if "disabled" in node.attrib and _uint(node, "disabled") > counts["tests"]:
-        raise ValueError("JUnit suite disabled count exceeds its tests.")
+    # Producers differ on whether skipped includes disabled tests. A disabled count above the
+    # disabled testcases would mean that a listed test counted as passed did not run.
+    if "disabled" in node.attrib and _uint(node, "disabled") > counts["disabled"]:
+        raise ValueError("JUnit suite disabled count exceeds its disabled testcases.")
     for key in ("tests", "failures", "errors"):
         if key in node.attrib and _uint(node, key) != counts[key]:
             raise ValueError(f"JUnit suite {key} count disagrees with testcase results.")
@@ -177,14 +179,20 @@ def _coverage(root: ET.Element) -> int:
             number = _uint(line, "number")
             if number < 1:
                 raise ValueError("Cobertura line numbers start at one.")
-            own[number] = own.get(number, False) or _uint(line, "hits") > 0
-        # Method lines repeat class lines. A method line that the class omits or reports
-        # differently would be left out of the totals.
+            hit = _uint(line, "hits") > 0
+            own[number] = own.get(number, False) or hit
+        # Method lines repeat class lines, and several methods can share a line. A method line
+        # that the class omits or reports differently would be left out of the totals.
+        methods: dict[int, bool] = {}
         for line in cls.findall("./methods/method/lines/line"):
-            if own.get(_uint(line, "number")) != (_uint(line, "hits") > 0):
-                raise ValueError("Cobertura method lines disagree with their class lines.")
+            number, hit = _uint(line, "number"), _uint(line, "hits") > 0
+            methods[number] = methods.get(number, False) or hit
+        if any(own.get(number) != hit for number, hit in methods.items()):
+            raise ValueError("Cobertura method lines disagree with their class lines.")
+        # One source file can appear under several spellings, such as src/./a.py.
+        path = posixpath.normpath(filename)
         for number, hit in own.items():
-            key = filename, number
+            key = path, number
             lines[key] = lines.get(key, False) or hit
     if len(lines) != valid or sum(lines.values()) != covered:
         raise ValueError("Cobertura totals disagree with the reported source lines.")

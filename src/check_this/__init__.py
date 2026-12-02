@@ -297,7 +297,7 @@ def server(repo: Path, policy_path: Path | None = None) -> MCPServer:
             size += len(path) + min(len(text), 1000)
             end += 1
         # -I omits binary files. List the matching ones so that a NUL byte cannot hide a match.
-        listed = output(repo, *untrusted_git(repo), "grep", "-z", "-l", "--no-textconv", "--full-name", "-F",
+        listed = output(repo, *untrusted_git(repo), "grep", "-z", "-l", "--no-textconv", "--no-color", "--full-name", "-F",
                         "-e", literal, sha, "--", ":/", empty_on_no_match=True)
         text_paths = {path for path, _, _ in records}
         binary = sorted(path for path in listed.split(b"\0") if path and path not in text_paths)

@@ -60,6 +60,10 @@ class GateTests(unittest.TestCase):
         self.api.already_approved.return_value = True
         self.assertEqual(self.decision()["approval"], "already_approved")
         self.api.approve.assert_called_once()
+        # A dismissal during the refresh submits a new approval instead of reporting the old one.
+        self.api.already_approved.side_effect = [True, False]
+        self.assertEqual(self.decision()["approval"], "submitted")
+        self.assertEqual(self.api.approve.call_count, 2)
 
     def test_policy_floors_and_strict_types(self):
         for changes in [

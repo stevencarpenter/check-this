@@ -109,10 +109,10 @@ class MetricsTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "skipped count"):
                         metrics.collect(self.junit, self.cover)
 
-    def test_disabled_attribute_is_bounded_by_tests(self):
-        self.junit.write_text('<testsuite tests="1" disabled="1"><testcase name="a"/></testsuite>')
+    def test_disabled_attribute_is_bounded_by_disabled_testcases(self):
+        self.junit.write_text('<testsuite tests="2" disabled="1"><testcase name="a"/><testcase name="b" status="disabled"/></testsuite>')
         self.assertEqual(metrics.collect(self.junit, self.cover)["tests_passed"], 1)
-        self.junit.write_text('<testsuite tests="1" disabled="5"><testcase name="a"/></testsuite>')
+        self.junit.write_text('<testsuite tests="1" disabled="1"><testcase name="a"/></testsuite>')
         with self.assertRaisesRegex(ValueError, "disabled count"):
             metrics.collect(self.junit, self.cover)
 
@@ -122,13 +122,26 @@ class MetricsTests(unittest.TestCase):
                               f'</methods><lines><line number="1" hits="1"/></lines></class>' for f in files)
             return (f'<coverage lines-covered="{valid}" lines-valid="{valid}"><packages><package><classes>{classes}'
                     '</classes></package></packages></coverage>')
-        for method_line in ('<line number="2" hits="0"/>', '<line number="1" hits="0"/>'):
+        for method_line in ('<line number="2" hits="0"/>', '<line number="1" hits="0"/>',
+                            '<line number="1" hits="0"/><line number="1" hits="0"/>'):
             with self.subTest(method_line=method_line):
                 self.cover.write_text(report(method_line))
                 with self.assertRaisesRegex(ValueError, "method lines"):
                     metrics.collect(self.junit, self.cover)
         self.cover.write_text(report('<line number="1" hits="3"/>', files=("a.py", " a.py"), valid=2))
         self.assertEqual(metrics.collect(self.junit, self.cover)["line_coverage_bp"], 10000)
+        # Two methods on one line: the line is covered when either method ran.
+        self.cover.write_text(report('<line number="1" hits="2"/><line number="1" hits="0"/>'))
+        self.assertEqual(metrics.collect(self.junit, self.cover)["line_coverage_bp"], 10000)
+        # One file under two spellings counts once, so the declared totals disagree.
+        self.cover.write_text(report('<line number="1" hits="1"/>', files=("src/a.py", "src/./a.py"), valid=2))
+        with self.assertRaisesRegex(ValueError, "totals disagree"):
+            metrics.collect(self.junit, self.cover)
+        # Each duplicate class line is validated, including after a covered entry.
+        self.cover.write_text(report('').replace('<line number="1" hits="1"/></lines></class>',
+                                                 '<line number="1" hits="1"/><line number="1" hits="-1"/></lines></class>'))
+        with self.assertRaisesRegex(ValueError, "hits"):
+            metrics.collect(self.junit, self.cover)
 
     def test_unknown_encoding_is_invalid_input(self):
         self.junit.write_bytes(b'<?xml version="1.0" encoding="no-such-codec"?><testsuite/>')

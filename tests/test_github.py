@@ -96,6 +96,11 @@ class GitHubTests(unittest.TestCase):
             self.run.side_effect = [pages[0], second]
             with self.subTest(second=second), self.assertRaisesRegex(ValueError, "incomplete"):
                 self.github.runs(REPOSITORY, HEAD, "tests", 7)
+        # A row repeated across pages hides another row, even when the count matches.
+        self.run.side_effect = [encoded(dict(total_count=101, runs=[check(n) for n in range(100)])),
+                                encoded(dict(total_count=101, runs=[check(0)]))]
+        with self.assertRaisesRegex(ValueError, "incomplete"):
+            self.github.runs(REPOSITORY, HEAD, "tests", 7)
         self.run.side_effect = [encoded(dict(total_count=1001, runs=[check(n) for n in range(100)]))] * 10
         with self.assertRaisesRegex(ValueError, "incomplete"):
             self.github.runs(REPOSITORY, HEAD, "tests", 7)

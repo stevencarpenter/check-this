@@ -97,7 +97,7 @@ class GitHub:
             runs.extend(page["runs"])
             if len(runs) >= total or not page["runs"]:
                 break
-        if len(runs) != total:
+        if len(runs) != total or len({check.get("id") if isinstance(check, dict) else None for check in runs}) != total:
             raise ValueError("GitHub returned an incomplete check-run list.")
         for check in runs:
             if not isinstance(check, dict) or check.get("head_sha") != head or check.get("name") != name:

