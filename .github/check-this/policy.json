@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "repository": "stevencarpenter/check-this",
+  "branch": "main",
+  "app_id": 1,
+  "check_name": "check-this/metrics",
+  "max_age_minutes": 60,
+  "rules": {
+    "test_exit_code": {"op": "max", "value": 0},
+    "tests_failed": {"op": "max", "value": 0},
+    "tests_passed": {"op": "min", "value": 63},
+    "tests_skipped": {"op": "max", "value": 0},
+    "line_coverage_bp": {"op": "min", "value": 8500}
+  }
+}

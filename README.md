@@ -57,6 +57,22 @@ Ask the host to **review my current branch against main with check-this**. For c
 
 Each process retains the four most recently opened distinct snapshots. A snapshot can contain up to 8 MiB of UTF-8 text. When Git output contains bytes that are not valid UTF-8, the tool shows each byte as `\xNN` and returns `invalid_utf8: true`. Reopen an evicted snapshot to read it again. A Git binary diff supplies metadata only. For local commits, the review tools ignore `.gitattributes` from the reviewed change, so Git detects binary files from their content. `review_pr` and `review_patch` keep the supplied diff as it is, so compare the exact commits locally with `review_git` when the evidence must not depend on attributes. A NUL byte makes Git treat a text file as binary. `review_files` marks such sections with `binary: true`, and `review_source` returns their text with each NUL byte shown as `\x00`. `review_source` returns a line longer than 16,000 characters in parts. Continue at `next_line` and `next_column`. Plain unified diffs without Git file headers appear as a single section. The MCP host receives each page it requests.
 
+## Use check-this on this repository
+
+This repository runs its own tools.
+
+- `.mcp.json` starts the review server from this checkout for MCP hosts that read project configuration, such as Claude Code.
+- `Measure check-this` runs the tests on each PR's tested merge without credentials. It uploads JUnit and Cobertura reports and the wheel. Measurement pins pytest below 9, because pytest 9 counts unittest subtests in the suite total without testcase elements.
+- `check-this release gate` runs from the default branch after each measurement. It installs check-this from the default branch, then runs `begin`, `publish`, `enforce`, and `approve` with the policy in `.github/check-this/policy.json`. The exit status and completion time come from GitHub's record of the measurement run.
+
+The release gate stays off until the repository has these settings:
+
+1. A dedicated GitHub App installed on this repository with checks write, commit statuses write, pull requests write, and contents read.
+2. The App ID in the repository variable `CHECK_THIS_APP_ID`. The gate replaces `app_id` in the policy with this value.
+3. The App private key in the repository secret `CHECK_THIS_APP_PRIVATE_KEY`.
+
+The gate runs only for PRs from branches in this repository.
+
 ## Verify
 
 Run `uv run --locked python -m unittest discover -s tests -v` for the Git fixture, pagination, adapter, and stdio checks.

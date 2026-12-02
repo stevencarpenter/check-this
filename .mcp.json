@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "check-this": {
+      "type": "stdio",
+      "command": "uv",
+      "args": ["run", "--locked", "--quiet", "check-this"]
+    }
+  }
+}
