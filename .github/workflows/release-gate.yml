@@ -18,6 +18,7 @@ jobs:
     if: >-
       vars.CHECK_THIS_APP_ID != '' &&
       github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.path == '.github/workflows/measure.yml' &&
       github.event.workflow_run.conclusion != 'cancelled' &&
       github.event.workflow_run.head_repository.full_name == github.repository &&
       github.event.workflow_run.pull_requests[0].number
@@ -50,8 +51,10 @@ jobs:
           [[ "$tested" =~ ^([0-9a-f]{40}|[0-9a-f]{64})$ ]]
           echo "TESTED=$tested" >> "$GITHUB_ENV"
           wheels=(measurement/dist/*.whl)
-          [ "${#wheels[@]}" -eq 1 ] && [ -f "${wheels[0]}" ]
-          echo "ARTIFACT=${wheels[0]}" >> "$GITHUB_ENV"
+          [ "${#wheels[@]}" -eq 1 ] && [ -f "${wheels[0]}" ] && [ ! -L "${wheels[0]}" ]
+          # Copy to a fixed path so that no uploaded file name reaches GITHUB_ENV.
+          cp -- "${wheels[0]}" "$RUNNER_TEMP/artifact.whl"
+          echo "ARTIFACT=$RUNNER_TEMP/artifact.whl" >> "$GITHUB_ENV"
       - name: Fetch the tested merge without running its code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
