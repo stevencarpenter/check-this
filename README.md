@@ -71,7 +71,7 @@ The release gate stays off until the repository has these settings:
 2. The App ID in the repository variable `CHECK_THIS_APP_ID`. The gate replaces `app_id` in the policy with this value.
 3. The App private key in the repository secret `CHECK_THIS_APP_PRIVATE_KEY`.
 
-The gate runs only for PRs from branches in this repository.
+The gate runs only for PRs from branches in this repository. This repository uses the App `check-this-stevencarpenter`. Its credentials are in the 1Password item "check-this GitHub App".
 
 ## Verify
 
