@@ -266,7 +266,8 @@ class MetricsTests(unittest.TestCase):
               patch.object(metrics.GitHub, "gate_status") as status,
               contextlib.redirect_stdout(output)):
             self.assertEqual(started.handler(started), 0)
-            status.assert_called_once_with(args.repository, tested, "pending", "CI measurements in progress")
+            self.assertEqual([c.args for c in status.call_args_list],
+                             [(args.repository, sha, "pending", "CI measurements in progress") for sha in (tested, head)])
             self.assertEqual(json.loads(output.getvalue())["check_id"], 32)
             self.assertEqual(check["status"], "in_progress")
             original_id = check["external_id"]
