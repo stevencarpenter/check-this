@@ -305,7 +305,9 @@ def _confirm(response: dict, expected: dict) -> None:
 def begin(args: argparse.Namespace) -> int:
     identity = _identity(args)
     api = GitHub(Path.cwd())
-    api.gate_status(args.repository, args.tested, "pending", "CI measurements in progress")
+    # Branch protection reads statuses on the PR head, so mark both commits pending.
+    for sha in dict.fromkeys((args.tested, args.head)):
+        api.gate_status(args.repository, sha, "pending", "CI measurements in progress")
     payload = {**identity, "status": "in_progress"}
     result = _check(api, "POST", f"/repos/{args.repository}/check-runs", payload)
     _confirm(result, {**payload, "conclusion": None})

@@ -220,6 +220,19 @@ class GateTests(unittest.TestCase):
             enforce(self.api, self.policy, 12, self.pr["merge_commit"])
         self.assertEqual(self.api.gate_status.call_args.args[2], "error")
 
+    def test_enforcement_sets_the_status_on_the_measured_head(self):
+        self.api.runs.return_value = [self.run_check()]
+        merge, head = self.pr["merge_commit"], self.pr["head"]
+        self.assertEqual(enforce(self.api, self.policy, 12, merge, expected_head=head)["decision"], "pass")
+        self.assertEqual([c.args[1:3] for c in self.api.gate_status.call_args_list],
+                         [(merge, "pending"), (head, "pending"), (merge, "success"), (head, "success")])
+        self.api.gate_status.reset_mock()
+        # A head that moved after measurement gets a failure, never the old success.
+        result = enforce(self.api, self.policy, 12, merge, expected_head="9"*40)
+        self.assert_blocked(result, "head the controller measured")
+        self.assertEqual([c.args[1:3] for c in self.api.gate_status.call_args_list][-2:],
+                         [(merge, "failure"), ("9"*40, "failure")])
+
     def test_release_requires_merged_pr_matching_tree_and_exact_bytes(self):
         deployed = "e"*40
         self.api.pull.return_value = self.pr | {"merged":True, "state":"closed", "merge_commit":deployed}
