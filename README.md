@@ -4,7 +4,7 @@ Review Git changes through MCP and approve GitHub pull requests from measured CI
 
 ## Install
 
-Run `uv sync --locked` in this checkout. Use `uv run --locked check-this --help` to list commands. To install the CLI outside this checkout, build with `uv build` and install the generated wheel. Builds use Python 3.15. The minimum runtime is Python 3.14, the system Python on Ubuntu 26.04 LTS. The stdio server supports MCP revision `2026-07-28`. The review tools need Git 2.41 or newer, and the server stops at startup with an older Git. GitHub operations use `gh-axi` and its authenticated `gh` dependency. The release commands target github.com.
+Run `uv sync --locked` in this checkout. Use `uv run --locked check-this --help` to list commands. To install the CLI outside this checkout, build with `uv build` and install the generated wheel. Builds use Python 3.15. The minimum runtime is Python 3.14, the system Python on Ubuntu 26.04 LTS. The stdio server supports MCP revision `2026-07-28`. check-this runs on macOS and Linux. It does not support Windows, because it waits on command pipes with `select`, and the server stops at startup on Windows. The review tools need Git 2.41 or newer, and the server stops at startup with an older Git. GitHub operations use `gh-axi` and its authenticated `gh` dependency. `review_pr` calls `gh api` directly, because `gh-axi` decodes output as UTF-8 and loses bytes that are not valid UTF-8. The release commands target github.com.
 
 ## Production integration
 
@@ -45,24 +45,30 @@ Ask the host to **review my current branch against main with check-this**. For c
 | Feature branch | `review_git {"kind":"branch","base":"main","head":"topic"}` compares from the merge base. |
 | Two exact revisions | `review_git {"kind":"range","base":"v1","head":"v2"}` compares the endpoints. |
 | Index or tracked working changes | `review_git {"kind":"staged"}` or `review_git {"kind":"unstaged"}`. Untracked files require a supplied patch. |
-| GitHub pull request | `review_pr {"repository":"owner/repo","number":42}` requires gh-axi on the server PATH and GitHub read access. |
+| GitHub pull request | `review_pr {"repository":"owner/repo","number":42}` requires an authenticated `gh` on the server PATH and GitHub read access. |
 | Change from another provider | Pass unified diff text to `review_patch`. |
 
 ## Review evidence
 
 1. Open the change and retain its snapshot ID. Local commit comparisons also return the exact base and head commit IDs.
 2. Call `review_files` to enumerate the snapshot. Call `review_read` on each relevant section. Follow each tool's `next_offset` until it returns null.
-3. Use `review_search` to find a changed symbol's callers and tests in a local commit. It returns path, line, and text records, and it lists matching binary files in `binary_files`. Continue the text matches at `next_offset` and the binary files at `next_binary_offset`. Use `review_source` at that same commit to inspect the contract. For PRs and supplied patches, use a matching local revision or the host's provider tools for surrounding source.
+3. Use `review_search` to find a changed symbol's callers and tests in a local commit. It returns path, line, and text records, and it lists matching binary files in `binary_files`. Continue the text matches at `next_offset` and the binary files at `next_binary_offset`. Use `review_source` at that same commit to inspect the contract. For a path that is not valid UTF-8, pass the returned `path_hex` to `review_source` in place of `path`. For PRs and supplied patches, use a matching local revision or the host's provider tools for surrounding source.
 4. Report introduced defects with the trigger, effect, and changed line. State which behavior or files the evidence did not cover.
 
-Each process retains the four most recently opened distinct snapshots. A snapshot can contain up to 8 MiB of UTF-8 text. When Git output contains bytes that are not valid UTF-8, the tool shows each byte as `\xNN` and returns `invalid_utf8: true`. Reopen an evicted snapshot to read it again. A Git binary diff supplies metadata only. For local commits, the review tools ignore `.gitattributes` from the reviewed change, so Git detects binary files from their content. `review_pr` and `review_patch` keep the supplied diff as it is, so compare the exact commits locally with `review_git` when the evidence must not depend on attributes. A NUL byte makes Git treat a text file as binary. `review_files` marks such sections with `binary: true`, and `review_source` returns their text with each NUL byte shown as `\x00`. `review_source` returns a line longer than 16,000 characters in parts. Continue at `next_line` and `next_column`. Plain unified diffs without Git file headers appear as a single section. The MCP host receives each page it requests.
+Each process retains the four most recently opened distinct snapshots. A snapshot can contain up to 8 MiB of diff. Reopen an evicted snapshot to read it again.
+
+Text with a NUL byte or bytes that are not valid UTF-8 is escaped, and the result marks it with `escaped: true`. In escaped text, `\\` is one backslash and `\xNN` is one byte that is NUL or not valid UTF-8, so the text maps back to exactly one byte string. Other text is returned unchanged. The tools escape each diff section, each search match, and each `review_source` page on its own. A path that is not valid UTF-8 is shown escaped and also returned as `path_hex`.
+
+A Git binary diff supplies metadata only. For local commits, the review tools ignore `.gitattributes` from the reviewed change, so Git detects binary files from their content. Git checks only the start of a file for a NUL byte. `review_files` marks a section with `binary: true` when Git reports a binary file or when the section contains a NUL byte. A change of file mode alone shows no content. `review_pr` and `review_patch` keep the supplied diff as it is, so compare the exact commits locally with `review_git` when the evidence must not depend on attributes.
+
+`review_source` reads a committed blob by default. With `source: "index"` it reads the staged blob, and with `source: "worktree"` it reads a tracked file on disk. Use these to read the new side of a staged or unstaged binary change. `binary: true` means that the file has a NUL byte anywhere. `review_source` streams the file, so it can read files of any size, one page at a time. It returns a line longer than 16,000 characters in parts. Continue at `next_line` and `next_column`. Columns count bytes. `review_search` streams Git's output in the same way, so a search with any number of matches returns pages. Plain unified diffs without Git file headers appear as a single section. The MCP host receives each page it requests.
 
 ## Use check-this on this repository
 
 This repository runs its own tools.
 
 - `.mcp.json` starts the review server from this checkout for MCP hosts that read project configuration, such as Claude Code.
-- `Measure check-this` runs the tests on each PR's tested merge without credentials. It uploads JUnit and Cobertura reports and the wheel. Measurement pins pytest below 9, because pytest 9 counts unittest subtests in the suite total without testcase elements.
+- `Measure check-this` runs the tests on each PR's tested merge without credentials. It uploads JUnit and Cobertura reports and the wheel. Measurement pins pytest below 9 until the default branch has a collector that accepts pytest 9 reports, because the gate runs the collector from the default branch.
 - `check-this release gate` runs from the default branch after each measurement. It installs check-this from the default branch, then runs `begin`, `publish`, and `enforce` with the policy in `.github/check-this/policy.json`. It sets `check-this/release` on the PR head and on the tested merge. The exit status and completion time come from GitHub's record of the measurement run. A PR controls its own measurement workflow, tests, and uploaded reports, so the gate does not run `approve`. Human review of each PR stays required.
 
 The release gate stays off until the repository has these settings:
