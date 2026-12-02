@@ -1,6 +1,8 @@
 name: check-this release gate
 # workflow_run always runs this file and the controller from the default branch, never from the PR.
-# The job never runs code from the candidate checkout.
+# The job never runs code from the candidate checkout. The PR controls the measurement workflow,
+# its tests, and its reports, so this gate sets a status only. It never approves, and human review
+# stays required.
 on:
   workflow_run:
     workflows: [Measure check-this]
@@ -67,7 +69,7 @@ jobs:
         with:
           app-id: ${{ vars.CHECK_THIS_APP_ID }}
           private-key: ${{ secrets.CHECK_THIS_APP_PRIVATE_KEY }}
-      - name: Measure, enforce, and approve
+      - name: Publish the measurement and set the release status
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}
           APP_ID: ${{ vars.CHECK_THIS_APP_ID }}
@@ -80,4 +82,3 @@ jobs:
             --measured-at "$MEASURED_AT" --test-exit "$TEST_EXIT" --junit measurement/junit.xml \
             --coverage measurement/coverage.xml --artifact "$ARTIFACT"
           $CHECK_THIS enforce --policy "$policy" --pr "$PR" --expect-merge "$TESTED" --expect-run-url "$RUN_URL"
-          $CHECK_THIS approve --policy "$policy" --pr "$PR" --expect-merge "$TESTED" --expect-run-url "$RUN_URL"

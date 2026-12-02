@@ -63,11 +63,11 @@ This repository runs its own tools.
 
 - `.mcp.json` starts the review server from this checkout for MCP hosts that read project configuration, such as Claude Code.
 - `Measure check-this` runs the tests on each PR's tested merge without credentials. It uploads JUnit and Cobertura reports and the wheel. Measurement pins pytest below 9, because pytest 9 counts unittest subtests in the suite total without testcase elements.
-- `check-this release gate` runs from the default branch after each measurement. It installs check-this from the default branch, then runs `begin`, `publish`, `enforce`, and `approve` with the policy in `.github/check-this/policy.json`. The exit status and completion time come from GitHub's record of the measurement run.
+- `check-this release gate` runs from the default branch after each measurement. It installs check-this from the default branch, then runs `begin`, `publish`, and `enforce` with the policy in `.github/check-this/policy.json`. The exit status and completion time come from GitHub's record of the measurement run. A PR controls its own measurement workflow, tests, and uploaded reports, so the gate does not run `approve`. Human review of each PR stays required.
 
 The release gate stays off until the repository has these settings:
 
-1. A dedicated GitHub App installed on this repository with checks write, commit statuses write, pull requests write, and contents read.
+1. A dedicated GitHub App installed on this repository with checks write, commit statuses write, pull requests read, and contents read.
 2. The App ID in the repository variable `CHECK_THIS_APP_ID`. The gate replaces `app_id` in the policy with this value.
 3. The App private key in the repository secret `CHECK_THIS_APP_PRIVATE_KEY`.
 
