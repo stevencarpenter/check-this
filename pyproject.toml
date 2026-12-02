@@ -1,0 +1,23 @@
+[project]
+name = "check-this"
+version = "0.3.0"
+description = "Code review tools and a measured release policy for GitHub pull requests"
+readme = "README.md"
+requires-python = ">=3.14"
+dependencies = ["mcp>=2.3.0,<3", "pydantic>=2.14.4,<3"]
+
+[project.scripts]
+check-this = "check_this:main"
+
+[build-system]
+requires = ["uv_build==0.13.10"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+source-include = ["docs/**", "examples/**", "tests/*.py", "tests/evaluation.xml", "uv.lock"]
+
+[dependency-groups]
+measure = [
+    "coverage>=7,<8",
+    "pytest>=8.4,<9",
+]

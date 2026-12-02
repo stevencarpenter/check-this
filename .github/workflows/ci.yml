@@ -1,0 +1,18 @@
+name: Verify check-this
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-26.04
+    strategy:
+      matrix:
+        python: ["3.14", "3.15"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: python3 -m pip install --user --break-system-packages uv==0.13.10
+      - run: uv run --locked --python "${{ matrix.python }}" python -m unittest discover -s tests -v
+      - if: matrix.python == '3.15'
+        run: uv build --python 3.15

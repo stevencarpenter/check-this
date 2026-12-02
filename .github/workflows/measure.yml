@@ -1,0 +1,33 @@
+name: Measure check-this
+# Runs the candidate's tests without credentials. The release gate workflow publishes the result.
+on: pull_request
+permissions:
+  contents: read
+jobs:
+  measure:
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: python3 -m pip install --user --break-system-packages uv==0.13.10
+      - name: Run the tests on the tested merge
+        run: |
+          mkdir measurement
+          git rev-parse HEAD > measurement/tested.txt
+          # pytest 9 counts unittest subtests in the suite total without testcase elements (CHK-12).
+          set +e
+          uv run --locked --python 3.15 --group measure python -m coverage run --source=src/check_this \
+            -m pytest -p no:cacheprovider --junitxml=measurement/junit.xml tests
+          echo "$?" > measurement/test-exit.txt
+          set -e
+          uv run --locked --python 3.15 --group measure python -m coverage xml -o measurement/coverage.xml
+          uv build --python 3.15 --wheel --out-dir measurement/dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: check-this-measurement
+          path: measurement/
+          if-no-files-found: error
+          retention-days: 30
+      - run: exit "$(cat measurement/test-exit.txt)"

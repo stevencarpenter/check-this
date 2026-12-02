@@ -1,0 +1,16 @@
+{
+  "version": 1,
+  "repository": "example/service",
+  "branch": "main",
+  "app_id": 123456,
+  "check_name": "check-this/metrics",
+  "max_age_minutes": 60,
+  "rules": {
+    "test_exit_code": {"op": "max", "value": 0},
+    "tests_failed": {"op": "max", "value": 0},
+    "tests_passed": {"op": "min", "value": 1},
+    "tests_skipped": {"op": "max", "value": 0},
+    "line_coverage_bp": {"op": "min", "value": 9000},
+    "critical_journey_failures": {"op": "max", "value": 0}
+  }
+}
