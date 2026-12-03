@@ -63,6 +63,17 @@ A Git binary diff supplies metadata only. For local commits, the review tools ig
 
 `review_source` reads a committed blob by default. With `source: "index"` it reads the staged blob, and with `source: "worktree"` it reads a tracked file on disk. Use these to read the new side of a staged or unstaged binary change. `binary: true` means that the file has a NUL byte anywhere. `review_source` streams the file, so it can read files of any size, one page at a time. It returns a line longer than 16,000 characters in parts. Continue at `next_line` and `next_column`. Columns count bytes. `review_search` streams Git's output in the same way, so a search with any number of matches returns pages. Plain unified diffs without Git file headers appear as a single section. The MCP host receives each page it requests.
 
+## Test local changes with mutation testing
+`check_mutations` checks whether the tests detect a change to the Python lines that a branch adds, before a push. It changes one operator, constant, or statement at a time on the lines added since the merge base with the upstream branch, including uncommitted and untracked files. Then it runs the tests that execute that line. A mutant that the tests do not detect survives. The tool skips test files, type annotations, and docstrings.
+
+The server registers `check_mutations` and `check_job` by default. Clients ask before each call, because the tool executes repository code. Use it only on your own changes. To review a checkout of changes from another author, start the server with `--review-only`, which leaves both tools out.
+
+1. Call `check_mutations`. Pass `base` to compare from another commit, and `paths` to narrow the files. It returns a job ID at once.
+2. Call `check_job` with that ID until `status` is not `running`.
+3. Add a test for each survivor that shows untested behavior. Some survivors are equivalent: the change cannot alter behavior.
+
+The tool runs the tests in temporary copies of the worktree, so it executes repository code. It uses `.venv/bin/python` when the repository has one, and pytest when the repository configures pytest. It runs each test once under coverage to map changed lines to tests. Install coverage in the test environment for that map. Without coverage, each mutant runs every test.
+
 ## Use check-this on this repository
 
 This repository runs its own tools.

@@ -15,6 +15,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Review code and evaluate verified PR release metrics.")
     parser.add_argument("--repo", type=Path, default=Path.cwd(), help="Local checkout for review tools")
     parser.add_argument("--policy", type=Path, help="Trusted operator policy for MCP gate and approval tools")
+    parser.add_argument("--review-only", action="store_true",
+                        help="Leave out check_mutations, which runs the repository's tests and so executes its code")
     sub = parser.add_subparsers(dest="command")
     for name, help_text in [
         ("gate", "Evaluate measurements and print the decision"),
@@ -45,7 +47,7 @@ def main() -> None:
         if hasattr(args, "handler"):
             raise SystemExit(args.handler(args))
         if args.command is None:
-            server(repo, args.policy.resolve() if args.policy else None).run()
+            server(repo, args.policy.resolve() if args.policy else None, not args.review_only).run()
             return
         if args.policy is None:
             parser.error(f"{args.command} requires --policy")

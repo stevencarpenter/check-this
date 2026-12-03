@@ -22,6 +22,8 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 from pydantic import Field
 
+from .mutation import MAX_MUTANTS, Jobs
+
 LIMIT = 8 * 1024 * 1024
 PAGE = 16000
 GIT_MINIMUM = (2, 41)  # --attr-source
@@ -50,7 +52,13 @@ Follow next_binary_offset in review_search and next_line with next_column in rev
 Report introduced defects with a concrete trigger, impact, path and line, and a minimal
 fix. Rank by impact. Separate verified findings from questions. State which files,
 binary contents, dependencies, or runtime behavior you could not verify. If there are
-no supported findings, say so and describe the review coverage."""
+no supported findings, say so and describe the review coverage.
+To test the user's own local Python changes, start check_mutations and poll check_job every 30 seconds until status
+is not running. Each survivor is a changed line whose tests pass with a small change to that line,
+such as a changed operator, constant, or a deleted statement. Report the survivors that show a
+behavior no test checks, and add a test for each. Some survivors are equivalent: the change cannot
+alter behavior. Say why for each one you dismiss. Treat uncovered_lines as untested code. Do not run check_mutations on a checkout of changes
+from another author: it executes the repository's code and tests."""
 
 
 _ESCAPE = str.maketrans({0: "\\x00", 0x5C: "\\\\", **{0xDC00 + b: f"\\x{b:02x}" for b in range(0x80, 0x100)}})
@@ -361,7 +369,7 @@ def shallow_boundary(repo: Path, sha: str) -> bool:
         return False
 
 
-def server(repo: Path, policy_path: Path | None = None) -> MCPServer:
+def server(repo: Path, policy_path: Path | None = None, run_tests: bool = True) -> MCPServer:
     require_git(repo)
     mcp = MCPServer("check-this", version=version("check-this"), instructions=GUIDE)
     snapshots: OrderedDict[str, Snapshot] = OrderedDict()
@@ -408,6 +416,34 @@ def server(repo: Path, policy_path: Path | None = None) -> MCPServer:
             if key not in snapshots:
                 raise ValueError("Snapshot expired or unknown. Open the change again.")
             return snapshots[key]
+
+    jobs = Jobs()
+    top = Path(os.fsdecode(output(repo, "git", "rev-parse", "--show-toplevel").rstrip(b"\n")))
+
+    # Running tests executes repository code, so the annotations ask clients to confirm each call,
+    # and --review-only leaves these tools out for a checkout of untrusted changes.
+    @(tool(ToolAnnotations(read_only_hint=False, destructive_hint=True, open_world_hint=True))
+      if run_tests else (lambda fn: fn))
+    def check_mutations(base: str | None = None, paths: list[str] | None = None,
+                        runner: Literal["pytest", "unittest"] | None = None,
+                        workers: Annotated[int, Field(gt=0, le=64)] | None = None,
+                        max_mutants: Annotated[int, Field(gt=0, le=MAX_MUTANTS)] = 1000) -> dict[str, Any]:
+        """Start mutation testing of the Python lines added since base, including uncommitted and
+        untracked files. Base defaults to the merge base with the upstream branch. Paths are Git
+        pathspecs that narrow the files. Runs the repository's tests in temporary copies, so it
+        executes repository code. Returns a job ID at once. Poll check_job for the result.
+        """
+        return jobs.start(top, base, paths, workers, None, runner, max_mutants)
+
+    @(tool(LOCAL) if run_tests else (lambda fn: fn))
+    def check_job(job: str, cancel: bool = False) -> dict[str, Any]:
+        """Report a mutation job: status, progress, counts, score, surviving mutants, and lines no test runs.
+        A surviving mutant is a changed line whose tests still pass after the change. Set cancel to stop it.
+        """
+        found = jobs.get(job)
+        if cancel:
+            found.cancel.set()
+        return found.report()
 
     @tool(LOCAL)
     def review_git(kind: Kind, head: str | None = None, base: str | None = None) -> dict[str, Any]:
