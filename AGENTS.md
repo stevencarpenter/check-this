@@ -1,0 +1,41 @@
+# check-this
+
+check-this is a Python MCP server and CLI. The MCP server gives a host model read-only tools to review a Git change. The CLI publishes CI measurements to a GitHub pull request and sets a release status from an operator policy. `README.md` describes the MCP tools, the CLI commands, and the self-hosted release gate. `docs/release.md` describes the CI controller setup.
+
+`CLAUDE.md` is a symlink to this file. Edit `AGENTS.md` only.
+
+## Commands
+
+    uv sync --locked                                            # install
+    uv run --locked python -m unittest discover -s tests -v    # all tests, as CI runs them (about 1 minute)
+    uv run --locked python -m unittest discover -s tests -p test_gate.py   # one test module
+    uv run --locked check-this --help                           # list CLI commands
+    uv build                                                    # sdist and wheel
+
+The release gate measures with pytest and coverage, not unittest. Run the same measurement locally:
+
+    uv run --locked --group measure python -m coverage run --source=src/check_this -m pytest -p no:cacheprovider tests
+    uv run --locked --group measure python -m coverage report
+
+The `begin`, `publish`, `enforce`, `approve`, and `release` commands write to GitHub through `gh-axi`. Do not run them against a real repository. The tests replace the GitHub transport.
+
+## Layout
+
+- `src/check_this/__init__.py`: the stdio MCP server (`server()`), its review tools, and the Git helpers `output()` and `run()`.
+- `src/check_this/cli.py`: argument parsing for the server and the decision commands.
+- `src/check_this/gate.py`: the `Policy` and `Evidence` models and the gate decision.
+- `src/check_this/metrics.py`: JUnit and Cobertura parsing, and the `begin`, `publish`, and `verify-artifacts` commands.
+- `src/check_this/github.py`: GitHub API calls through `gh-axi`.
+- `tests/fixture.py`: builds the Git repository that `tests/test_review.py` and the host-model evaluation use. `tests/evaluation.xml` holds the evaluation questions and expected answers.
+- `.github/check-this/policy.json`: the release policy for this repository. `examples/policy.json`: the sample policy that `docs/release.md` and `tests/test_gate.py` read.
+- `.mcp.json`: starts the review server from this checkout.
+
+## Rules
+
+- Keep source compatible with Python 3.14. `.python-version` selects 3.15 for local work and builds, but `requires-python` is `>=3.14` and CI tests both versions.
+- `.github/check-this/policy.json` requires at least 63 passing tests, zero skipped tests, and at least 85% line coverage. The suite has 64 tests and 87% coverage at this commit. A PR that deletes or skips tests, or adds untested code, can fail the gate.
+- Keep pytest below 9 in the `measure` dependency group. pytest 9 counts unittest subtests in the suite total without testcase elements, and `publish` then rejects the JUnit report.
+- `release-gate.yml` runs from the default branch with App credentials. It must never run code from the candidate checkout (`merge`), and it must never call `approve`. Human review of each PR stays required.
+- Pin each GitHub Action to a commit SHA with a version comment. Keep the uv version (`0.13.10`) the same in the three workflows and in `uv_build` in `pyproject.toml`.
+- `README.md` states the server limits: four retained snapshots, 8 MiB per snapshot, and 16,000-character lines in `review_source`. Update `README.md` when you change `LIMIT`, `PAGE`, or the snapshot count in `src/check_this/__init__.py`.
+- Do not put `tests/evaluation.xml` in a host model's context during an evaluation. It holds the expected answers.
