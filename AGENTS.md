@@ -36,9 +36,10 @@ The `begin`, `publish`, `enforce`, and `approve` commands, and the `approve_pr` 
 
 ## Rules
 
+- Check a change locally before you push, because each push starts CI. Through the check-this MCP server, call `check_mutations` for changed Python lines and `review_local` for a model review, then poll `check_job`. Without MCP, run `uv run --locked check-this review-local`. Add a test for each survivor that shows untested behavior, and fix each confirmed finding.
 - Keep source compatible with Python 3.14. `.python-version` selects 3.15 for local work and builds, but `requires-python` is `>=3.14` and CI tests both versions.
 - `.github/check-this/policy.json` requires at least 63 passing tests, zero skipped tests, and at least 85% line coverage. A PR that deletes or skips tests, or adds untested code, can fail the gate.
-- `release-gate.yml` runs from the default branch with App credentials. It must never run code from the candidate checkout (`merge`), and it must never call `approve`. Human review of each PR stays required.
+- `release-gate.yml` runs from the default branch with App credentials. It must never run code from the candidate checkout (`merge`), and it must never call `approve`.
 - Open PRs from a branch in this repository. The release gate skips PRs from forks, so a fork PR gets no `check-this/release` status.
 - Pin each GitHub Action to a commit SHA with a version comment. Keep the uv version (`0.13.10`) the same in the three workflows and in `uv_build` in `pyproject.toml`.
 - `README.md` states the server limits: four retained snapshots, 8 MiB per snapshot, and a 16,000-character page in `review_source`, where a longer line continues on the next page. Update `README.md` when you change `LIMIT`, `PAGE`, or the snapshot count in `src/check_this/__init__.py`.

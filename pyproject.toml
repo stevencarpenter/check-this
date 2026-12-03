@@ -23,5 +23,5 @@ source-include = ["docs/**", "examples/**", "tests/*.py", "tests/evaluation.xml"
 [dependency-groups]
 measure = [
     "coverage>=7,<8",
-    "pytest>=8.4,<9",
+    "pytest>=9.2",
 ]
