@@ -33,6 +33,7 @@ _OUTCOMES = {
     "disabled": {"disabled", "notrun"},
 }
 _TOTALS = {"failure": "failures", "error": "errors", "skipped": "skipped", "disabled": "disabled"}
+_SEVERITY = ("error", "failure", "skipped")
 _COUNTS = ("tests", "passed", "failures", "errors", "skipped", "disabled")
 _CLASS = ["coverage", "packages", "package", "classes", "class"]
 
@@ -139,11 +140,11 @@ def _uint(tag: str, attributes: dict[str, str], attribute: str) -> int:
 
 
 def _outcome(attributes: dict[str, str], outcomes: list[str]) -> str:
-    if len(set(outcomes)) > 1:
-        raise ValueError("Conflicting JUnit testcase results.")
     status = attributes.get("status")
     if outcomes:
-        outcome = outcomes[0]
+        # pytest 9 writes one result element per subtest, so one testcase can hold a skipped
+        # subtest and a failed one. The most severe result decides, so a skip cannot hide a failure.
+        outcome = min(outcomes, key=_SEVERITY.index)
     else:
         suppressed = status == "notrun" and attributes.get("result") == "suppressed"
         outcome = "disabled" if status == "disabled" or suppressed else "passed"

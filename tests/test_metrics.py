@@ -73,6 +73,10 @@ class MetricsTests(unittest.TestCase):
             '<testsuite tests="0"><testcase name="only"/></testsuite>',
             # Extra failures need tests that the suite declares beyond its testcases.
             '<testsuite tests="1" failures="1"><testcase name="only"/></testsuite>',
+            # Failures and errors together cannot use more than the declared surplus.
+            '<testsuite tests="2" failures="1" errors="1"><testcase name="only"/></testsuite>',
+            # Without a declared tests total there is no surplus for extra failures.
+            '<testsuite failures="1"><testcase name="only"/></testsuite>',
             '<testsuite failures="0"><testcase name="bad"><failure/></testcase></testsuite>',
             '<testsuite errors="0"><testcase name="broken"><error/></testcase></testsuite>',
             '<testsuite><testcase name="retry"><flakyFailure/></testcase></testsuite>',
@@ -216,11 +220,35 @@ time="0.121"><failure message="AssertionError: 1 != 0">test_two.py:7: AssertionE
 message="AssertionError: 2 != 0">test_two.py:7: AssertionError</failure></testcase><testcase
 classname="test_pass.T" name="test_pass" time="0.001" /><testcase classname="test_pass.T" name="test_plain"
 time="0.000" /></testsuite></testsuites>"""
-        for report, expected in ((passing, (2, 0, 0)), (mixed, (2, 1, 1)), (two, (2, 2, 0))):
+        # One test skips two subtests. Another skips one subtest and fails another, so its testcase
+        # holds both a skipped and a failure element.
+        skips = """<?xml version="1.0" encoding="utf-8"?><testsuites name="pytest tests"><testsuite name="pytest"
+errors="0" failures="1" skipped="3" tests="7" time="0.022"><testcase classname="test_skipsub.T" name="test_skip_and_fail"
+time="0.012"><skipped type="pytest.skip" message="skipped subtest">test_skipsub.py:10: skipped subtest</skipped><failure
+message="AssertionError: 1 != 0">test_skipsub.py:15: AssertionError</failure></testcase><testcase
+classname="test_skipsub.T" name="test_two_skipped" time="0.001"><skipped type="pytest.skip" message="skipped subtest">
+test_skipsub.py:4: skipped subtest</skipped><skipped type="pytest.skip" message="skipped subtest">test_skipsub.py:4:
+skipped subtest</skipped></testcase></testsuite></testsuites>"""
+        for report, expected in ((passing, (2, 0, 0)), (mixed, (2, 1, 1)), (two, (2, 2, 0)), (skips, (0, 1, 3))):
             with self.subTest(report=report[-120:]):
                 self.junit.write_text(report)
                 found = metrics.collect(self.junit, self.cover)
                 # Passed tests never exceed the testcases, and a failing subtest still counts as failed.
+                self.assertEqual((found["tests_passed"], found["tests_failed"], found["tests_skipped"]), expected)
+
+    def test_one_extra_skip_beside_a_disabled_test(self):
+        # skipped="3" counts the skipped testcase, the disabled testcase, and one skipped subtest.
+        self.junit.write_text('<testsuite tests="5" skipped="3" disabled="1"><testcase name="a"/>'
+                              '<testcase name="b" status="disabled"/><testcase name="c"><skipped/></testcase></testsuite>')
+        found = metrics.collect(self.junit, self.cover)
+        self.assertEqual((found["tests_passed"], found["tests_failed"], found["tests_skipped"]), (1, 0, 3))
+
+    def test_most_severe_testcase_result_decides(self):
+        for elements, expected in (("<skipped/><failure/>", (0, 1, 0)), ("<failure/><skipped/>", (0, 1, 0)),
+                                   ("<error/><skipped/>", (0, 1, 0)), ("<skipped/><skipped/>", (0, 0, 1))):
+            with self.subTest(elements=elements):
+                self.junit.write_text(f'<testsuite><testcase name="x">{elements}</testcase></testsuite>')
+                found = metrics.collect(self.junit, self.cover)
                 self.assertEqual((found["tests_passed"], found["tests_failed"], found["tests_skipped"]), expected)
 
     def test_coverage_memory_at_the_report_limit(self):
