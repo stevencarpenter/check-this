@@ -5,11 +5,11 @@ import hashlib
 import json
 import posixpath
 import re
+from array import array
 from datetime import datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from urllib.parse import urlsplit
-from xml.etree import ElementTree as ET
 from xml.parsers import expat
 
 from . import run
@@ -33,59 +33,9 @@ _OUTCOMES = {
     "disabled": {"disabled", "notrun"},
 }
 _TOTALS = {"failure": "failures", "error": "errors", "skipped": "skipped", "disabled": "disabled"}
-
-
-def _without_doctype(data: bytes, doctype_root: str | None) -> bytes:
-    """Return the report without its DTD declaration, after bounding its depth and element count.
-
-    Accept only an external declaration for doctype_root, which expat never fetches. ElementTree then
-    parses the report as if it had no DTD and rejects every undeclared entity reference.
-    The scan covers the whole document so that the limits apply before ElementTree builds a tree.
-    """
-    scanner = expat.ParserCreate()
-    span = []
-    depth = elements = 0
-
-    def doctype(name: str, _system: str | None, _public: str | None, internal_subset: int) -> None:
-        if name != doctype_root or internal_subset:
-            raise ValueError("CI reports must omit XML DTDs and internal DTD subsets.")
-        # Expat reports the index after the external ID. Strip from the declaration's start.
-        start = data.rfind(b"<!DOCTYPE", 0, scanner.CurrentByteIndex)
-        if start < 0:
-            raise ValueError("Encode a CI report that declares a DTD as UTF-8.")
-        span.append(start)
-
-    def start(_name: str, _attributes: dict) -> None:
-        nonlocal depth, elements
-        if not elements:
-            span.append(scanner.CurrentByteIndex)
-        depth += 1
-        elements += 1
-        if depth > MAX_XML_DEPTH:
-            raise ValueError(f"CI reports cannot nest XML elements deeper than {MAX_XML_DEPTH} levels.")
-        if elements > MAX_XML_ELEMENTS:
-            raise ValueError(f"CI reports cannot contain more than {MAX_XML_ELEMENTS} XML elements.")
-
-    def end(_name: str) -> None:
-        nonlocal depth
-        depth -= 1
-
-    scanner.StartDoctypeDeclHandler = doctype
-    scanner.StartElementHandler = start
-    scanner.EndElementHandler = end
-    try:
-        scanner.Parse(data, True)
-    except expat.ExpatError:
-        return data  # ElementTree reports the parse error with the report path.
-    if len(span) == 2:
-        return data[:span[0]] + data[span[1]:]
-    return data
-
-
-class _NoDoctype(ET.TreeBuilder):
-    def doctype(self, name: str, pubid: str | None, system: str | None) -> None:
-        # _without_doctype removed the one accepted declaration. Any other declaration is rejected.
-        raise ValueError("CI reports must omit XML DTDs and internal DTD subsets.")
+_SEVERITY = ("error", "failure", "skipped")
+_COUNTS = ("tests", "passed", "failures", "errors", "skipped", "disabled")
+_CLASS = ["coverage", "packages", "package", "classes", "class"]
 
 
 def _read(path: Path, limit: int) -> bytes:
@@ -98,103 +48,291 @@ def _read(path: Path, limit: int) -> bytes:
     return data
 
 
-def _report(data: bytes, path: Path, doctype_root: str | None = None) -> ET.Element:
+class _Prolog(Exception):
+    """Stops the prolog scan at the first element."""
+
+
+def _reject_dtd(*_args) -> None:
+    raise ValueError("CI reports must omit XML DTDs and internal DTD subsets.")
+
+
+def _doctype_span(data: bytes, doctype_root: str | None) -> tuple[int, int] | None:
+    """Return the byte span of an accepted DTD declaration, which expat never fetches.
+
+    Accept only an external declaration for doctype_root. The scan stops at the first element.
+    """
+    scanner = expat.ParserCreate()
+    span: list[int] = []
+
+    def doctype(name: str, _system: str | None, _public: str | None, internal_subset: int) -> None:
+        if name != doctype_root or internal_subset:
+            _reject_dtd()
+        # Expat reports the index after the external ID. Strip from the declaration's start.
+        start = data.rfind(b"<!DOCTYPE", 0, scanner.CurrentByteIndex)
+        if start < 0:
+            raise ValueError("Encode a CI report that declares a DTD as UTF-8.")
+        span.append(start)
+
+    def first(_name: str, _attributes: dict) -> None:
+        span.append(scanner.CurrentByteIndex)
+        raise _Prolog
+
+    scanner.StartDoctypeDeclHandler = doctype
+    scanner.StartElementHandler = first
     try:
-        return ET.fromstring(_without_doctype(data, doctype_root), parser=ET.XMLParser(target=_NoDoctype()))
-    except ET.ParseError as exc:
-        raise ValueError(f"Invalid XML in {path}.") from exc
+        scanner.Parse(data, True)
+    except _Prolog:
+        pass
+    except (expat.ExpatError, LookupError):
+        return None  # The full parse reports the error with the report path.
+    return (span[0], span[1]) if len(span) == 2 else None
+
+
+def _parse(data: bytes, path: Path, doctype_root: str | None, start, end) -> None:
+    """Stream a report through expat and call start(tag, attributes) and end(tag) for each element.
+
+    The parser builds no tree, so memory stays bounded by the caller's records. The parse skips the
+    one accepted DTD declaration, so that a reference to an undeclared entity is an error.
+    """
+    parser = expat.ParserCreate()
+    depth = elements = 0
+
+    def element_start(name: str, attributes: dict[str, str]) -> None:
+        nonlocal depth, elements
+        depth += 1
+        elements += 1
+        if depth > MAX_XML_DEPTH:
+            raise ValueError(f"CI reports cannot nest XML elements deeper than {MAX_XML_DEPTH} levels.")
+        if elements > MAX_XML_ELEMENTS:
+            raise ValueError(f"CI reports cannot contain more than {MAX_XML_ELEMENTS} XML elements.")
+        start(name, attributes)
+
+    def element_end(name: str) -> None:
+        nonlocal depth
+        depth -= 1
+        end(name)
+
+    # Any declaration left after the accepted one is removed is rejected.
+    parser.StartDoctypeDeclHandler = _reject_dtd
+    parser.EntityDeclHandler = _reject_dtd
+    parser.SkippedEntityHandler = _reject_dtd
+    parser.StartElementHandler = element_start
+    parser.EndElementHandler = element_end
+    span = _doctype_span(data, doctype_root)
+    view = memoryview(data)
+    try:
+        if span:
+            parser.Parse(view[:span[0]], False)
+            parser.Parse(view[span[1]:], True)
+        else:
+            parser.Parse(view, True)
     except LookupError as exc:
         raise ValueError(f"Unsupported XML encoding in {path}.") from exc
+    except expat.ExpatError as exc:
+        raise ValueError(f"Invalid XML in {path}.") from exc
 
 
-def _uint(node: ET.Element, attribute: str) -> int:
-    value = node.get(attribute, "")
+def _uint(tag: str, attributes: dict[str, str], attribute: str) -> int:
+    value = attributes.get(attribute, "")
     if not re.fullmatch(r"[0-9]{1,16}", value) or int(value) > INTEGER_LIMIT:
-        raise ValueError(f"{node.tag} requires a nonnegative integer for {attribute}.")
+        raise ValueError(f"{tag} requires a nonnegative integer for {attribute}.")
     return int(value)
 
 
-def _junit(node: ET.Element, depth: int = 0) -> dict[str, int]:
-    if node.tag not in {"testsuite", "testsuites"} or depth > 32:
-        raise ValueError("Unsupported JUnit suite structure.")
-    counts = {"tests": 0, "failures": 0, "errors": 0, "skipped": 0, "disabled": 0}
-    for child in node:
-        if child.tag == "testsuite":
-            for key, value in _junit(child, depth + 1).items():
-                counts[key] += value
-        elif child.tag == "testcase":
-            # Node's built-in reporter writes top-level tests directly under <testsuites>.
-            if not child.get("name", "").strip():
-                raise ValueError("Each JUnit testcase needs a name.")
-            outcomes = []
-            for detail in child:
-                if detail.tag in {"error", "failure", "skipped"}:
-                    outcomes.append(detail.tag)
-                elif detail.tag not in {"properties", "system-out", "system-err"}:
-                    raise ValueError("Unsupported JUnit testcase result element.")
-            if len(set(outcomes)) > 1:
-                raise ValueError("Conflicting JUnit testcase results.")
-            status = child.get("status")
-            if outcomes:
-                outcome = outcomes[0]
-            else:
-                suppressed = status == "notrun" and child.get("result") == "suppressed"
-                outcome = "disabled" if status == "disabled" or suppressed else "passed"
-            if status is not None and status not in _OUTCOMES[outcome]:
-                raise ValueError("Unsupported or conflicting JUnit testcase status.")
-            result = child.get("result")
-            if result not in {None, "completed", outcome} and not (outcome == "disabled" and result == "suppressed"):
-                raise ValueError("Unsupported or conflicting JUnit testcase result.")
-            counts["tests"] += 1
-            if outcome != "passed":
-                counts[_TOTALS[outcome]] += 1
-        elif child.tag not in {"properties", "system-err", "system-out"}:
-            raise ValueError("Unsupported JUnit suite element.")
+def _outcome(attributes: dict[str, str], outcomes: list[str]) -> str:
+    status = attributes.get("status")
+    if outcomes:
+        # pytest 9 writes one result element per subtest, so one testcase can hold a skipped
+        # subtest and a failed one. The most severe result decides, so a skip cannot hide a failure.
+        outcome = min(outcomes, key=_SEVERITY.index)
+    else:
+        suppressed = status == "notrun" and attributes.get("result") == "suppressed"
+        outcome = "disabled" if status == "disabled" or suppressed else "passed"
+    if status is not None and status not in _OUTCOMES[outcome]:
+        raise ValueError("Unsupported or conflicting JUnit testcase status.")
+    result = attributes.get("result")
+    if result not in {None, "completed", outcome} and not (outcome == "disabled" and result == "suppressed"):
+        raise ValueError("Unsupported or conflicting JUnit testcase result.")
+    return outcome
+
+
+def _suite(attributes: dict[str, str], counts: dict[str, int]) -> dict[str, int]:
+    """Check a suite's declared totals against its testcases and return the totals to report.
+
+    pytest 9 counts each unittest subtest in tests, failures, errors, and skipped, but writes one
+    testcase per test. A declared total can therefore exceed the testcases. Report the larger
+    failure, error, and skip totals so that a failing subtest blocks. Passed tests come only from
+    testcases, so a declared total cannot raise them.
+    """
+    def declared(key: str) -> int | None:
+        return _uint("testsuite", attributes, key) if key in attributes else None
+
     # Producers differ on whether skipped includes disabled tests. A disabled count above the
     # disabled testcases would mean that a listed test counted as passed did not run.
-    if "disabled" in node.attrib and _uint(node, "disabled") > counts["disabled"]:
+    disabled = declared("disabled")
+    if disabled is not None and disabled > counts["disabled"]:
         raise ValueError("JUnit suite disabled count exceeds its disabled testcases.")
-    for key in ("tests", "failures", "errors"):
-        if key in node.attrib and _uint(node, key) != counts[key]:
+    tests = declared("tests")
+    if tests is not None and tests < counts["tests"]:
+        raise ValueError("JUnit suite tests count disagrees with testcase results.")
+    # Only tests that the suite declares beyond its testcases can carry extra subtest results.
+    surplus = 0 if tests is None else tests - counts["tests"]
+    for key in ("failures", "errors"):
+        value = declared(key)
+        if value is None:
+            continue
+        if not 0 <= value - counts[key] <= surplus:
             raise ValueError(f"JUnit suite {key} count disagrees with testcase results.")
-    if "skipped" in node.attrib and _uint(node, "skipped") not in {counts["skipped"], counts["skipped"] + counts["disabled"]}:
-        raise ValueError("JUnit suite skipped count disagrees with testcase results.")
+        surplus -= value - counts[key]
+        counts[key] = value
+    skipped = declared("skipped")
+    if skipped is not None:
+        extra = skipped - counts["skipped"] - counts["disabled"]
+        if 0 < extra <= surplus:
+            counts["skipped"] += extra
+        elif skipped not in {counts["skipped"], counts["skipped"] + counts["disabled"]}:
+            raise ValueError("JUnit suite skipped count disagrees with testcase results.")
     return counts
 
 
-def _coverage(root: ET.Element) -> int:
-    if root.tag != "coverage":
-        raise ValueError("Expected a Cobertura coverage report.")
-    covered = _uint(root, "lines-covered")
-    valid = _uint(root, "lines-valid")
+def _junit(data: bytes, path: Path) -> dict[str, int]:
+    """Count JUnit testcase outcomes while the report streams through the parser."""
+    # Each frame is [kind, attributes, counts or outcomes]. Kind "other" covers ignored content.
+    stack: list[list] = []
+    total: dict[str, int] = {}
+
+    def add(target: dict[str, int], counts: dict[str, int]) -> None:
+        for key, value in counts.items():
+            target[key] += value
+
+    def start(tag: str, attributes: dict[str, str]) -> None:
+        if not stack:
+            if tag not in {"testsuite", "testsuites"}:
+                raise ValueError("Unsupported JUnit suite structure.")
+            stack.append(["suite", attributes, dict.fromkeys(_COUNTS, 0)])
+            return
+        kind = stack[-1][0]
+        if kind == "suite" and tag == "testsuite":
+            if sum(frame[0] == "suite" for frame in stack) > 32:
+                raise ValueError("Unsupported JUnit suite structure.")
+            stack.append(["suite", attributes, dict.fromkeys(_COUNTS, 0)])
+        elif kind == "suite" and tag == "testcase":
+            # Node's built-in reporter writes top-level tests directly under <testsuites>.
+            if not attributes.get("name", "").strip():
+                raise ValueError("Each JUnit testcase needs a name.")
+            stack.append(["case", attributes, []])
+        elif kind == "suite":
+            if tag not in {"properties", "system-err", "system-out"}:
+                raise ValueError("Unsupported JUnit suite element.")
+            stack.append(["other"])
+        elif kind == "case":
+            if tag in {"error", "failure", "skipped"}:
+                stack[-1][2].append(tag)
+            elif tag not in {"properties", "system-out", "system-err"}:
+                raise ValueError("Unsupported JUnit testcase result element.")
+            stack.append(["other"])
+        else:
+            stack.append(["other"])
+
+    def end(_tag: str) -> None:
+        frame = stack.pop()
+        if frame[0] == "case":
+            outcome = _outcome(frame[1], frame[2])
+            counts = stack[-1][2]
+            counts["tests"] += 1
+            counts["passed" if outcome == "passed" else _TOTALS[outcome]] += 1
+        elif frame[0] == "suite":
+            counts = _suite(frame[1], frame[2])
+            if stack:
+                add(stack[-1][2], counts)
+            else:
+                total.update(counts)
+
+    _parse(data, path, None, start, end)
+    if not total:
+        raise ValueError("Unsupported JUnit suite structure.")
+    return total
+
+
+def _merge(values: array) -> array:
+    """Sort encoded lines (number * 2 + hit) and merge repeats of one line: covered when any repeat is."""
+    merged = array("Q")
+    last = -1
+    ordered = all(values[i] <= values[i + 1] for i in range(len(values) - 1))
+    for value in (values if ordered else sorted(values)):
+        if value >> 1 == last:
+            merged[-1] |= value & 1
+        else:
+            merged.append(value)
+            last = value >> 1
+    return merged
+
+
+def _coverage(data: bytes, path: Path) -> int:
+    """Compute line coverage in basis points while the report streams through the parser.
+
+    Memory budget: the report bytes, 8 bytes per line in arrays, and about 40 more bytes per line of
+    one class or file while its lines are sorted. Reports list lines in order, which skips the sort.
+    An ElementTree element costs several hundred bytes.
+    """
+    stack: list[str] = []
+    root: dict[str, str] = {}
+    files: dict[str, array] = {}
+    filename = ""
+    own = array("Q")
+    methods = array("Q")
+
+    def line(attributes: dict[str, str], method: bool) -> int:
+        number = _uint("line", attributes, "number")
+        if number < 1 and not method:
+            raise ValueError("Cobertura line numbers start at one.")
+        return number * 2 + (_uint("line", attributes, "hits") > 0)
+
+    def start(tag: str, attributes: dict[str, str]) -> None:
+        nonlocal filename, own, methods
+        stack.append(tag)
+        depth = len(stack)
+        if depth == 1:
+            if tag != "coverage":
+                raise ValueError("Expected a Cobertura coverage report.")
+            root.update(attributes)
+        elif depth >= 5 and stack[:5] == _CLASS:
+            if depth == 5:
+                filename = attributes.get("filename", "")
+                if not filename.strip():
+                    raise ValueError("Cobertura class is missing its source filename.")
+                own, methods = array("Q"), array("Q")
+            elif depth == 7 and stack[5:] == ["lines", "line"]:
+                own.append(line(attributes, False))
+            elif depth == 9 and stack[5:] == ["methods", "method", "lines", "line"]:
+                methods.append(line(attributes, True))
+
+    def end(_tag: str) -> None:
+        if stack == _CLASS:
+            merged = _merge(own)
+            # Method lines repeat class lines, and several methods can share a line. A method line
+            # that the class omits or reports differently would be left out of the totals.
+            at = 0
+            for value in _merge(methods):
+                while at < len(merged) and merged[at] >> 1 < value >> 1:
+                    at += 1
+                if at == len(merged) or merged[at] != value:
+                    raise ValueError("Cobertura method lines disagree with their class lines.")
+            # One source file can appear under several spellings, such as src/./a.py.
+            files.setdefault(posixpath.normpath(filename), array("Q")).extend(merged)
+        stack.pop()
+
+    _parse(data, path, "coverage", start, end)
+    covered = _uint("coverage", root, "lines-covered")
+    valid = _uint("coverage", root, "lines-valid")
     if not 0 <= covered <= valid or not valid:
         raise ValueError("Invalid Cobertura covered or valid line count.")
-    lines: dict[tuple[str, int], bool] = {}
-    for cls in root.findall("./packages/package/classes/class"):
-        filename = cls.get("filename", "")
-        if not filename.strip():
-            raise ValueError("Cobertura class is missing its source filename.")
-        own: dict[int, bool] = {}
-        for line in cls.findall("./lines/line"):
-            number = _uint(line, "number")
-            if number < 1:
-                raise ValueError("Cobertura line numbers start at one.")
-            hit = _uint(line, "hits") > 0
-            own[number] = own.get(number, False) or hit
-        # Method lines repeat class lines, and several methods can share a line. A method line
-        # that the class omits or reports differently would be left out of the totals.
-        methods: dict[int, bool] = {}
-        for line in cls.findall("./methods/method/lines/line"):
-            number, hit = _uint(line, "number"), _uint(line, "hits") > 0
-            methods[number] = methods.get(number, False) or hit
-        if any(own.get(number) != hit for number, hit in methods.items()):
-            raise ValueError("Cobertura method lines disagree with their class lines.")
-        # One source file can appear under several spellings, such as src/./a.py.
-        path = posixpath.normpath(filename)
-        for number, hit in own.items():
-            key = path, number
-            lines[key] = lines.get(key, False) or hit
-    if len(lines) != valid or sum(lines.values()) != covered:
+    lines = hits = 0
+    for name in list(files):
+        merged = _merge(files.pop(name))
+        lines += len(merged)
+        hits += sum(value & 1 for value in merged)
+    if lines != valid or hits != covered:
         raise ValueError("Cobertura totals disagree with the reported source lines.")
     return 10000 * covered // valid
 
@@ -232,15 +370,14 @@ def _collect_artifacts(junit: Path, coverage: Path, extra: Path | None,
         hashes[name] = hashlib.sha256(data).hexdigest()
         return data
 
-    counts = _junit(_report(read("junit", junit, REPORT_LIMIT), junit))
+    counts = _junit(read("junit", junit, REPORT_LIMIT), junit)
     if not counts["tests"]:
         raise ValueError("JUnit contains no testcases.")
-    failed = counts["failures"] + counts["errors"]
-    skipped = counts["skipped"] + counts["disabled"]
     values = {
-        "tests_passed": counts["tests"] - failed - skipped,
-        "tests_failed": failed, "tests_skipped": skipped,
-        "line_coverage_bp": _coverage(_report(read("coverage", coverage, REPORT_LIMIT), coverage, "coverage")),
+        "tests_passed": counts["passed"],
+        "tests_failed": counts["failures"] + counts["errors"],
+        "tests_skipped": counts["skipped"] + counts["disabled"],
+        "line_coverage_bp": _coverage(read("coverage", coverage, REPORT_LIMIT), coverage),
     }
     if extra is not None:
         extras = _extra(read("extra_metrics", extra, 32 * 1024))
