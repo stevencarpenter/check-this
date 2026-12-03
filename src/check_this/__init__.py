@@ -22,6 +22,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 from pydantic import Field
 
+from .llm import Reviewer, start_review
 from .mutation import MAX_MUTANTS, Jobs
 
 LIMIT = 8 * 1024 * 1024
@@ -58,7 +59,11 @@ is not running. Each survivor is a changed line whose tests pass with a small ch
 such as a changed operator, constant, or a deleted statement. Report the survivors that show a
 behavior no test checks, and add a test for each. Some survivors are equivalent: the change cannot
 alter behavior. Say why for each one you dismiss. Treat uncovered_lines as untested code. Do not run check_mutations on a checkout of changes
-from another author: it executes the repository's code and tests."""
+from another author: it executes the repository's code and tests.
+Run review_local only on the user's own changes. To get a model review of local changes before a push, start review_local and poll check_job every 30 seconds.
+Model findings are advisory. Before you act on a finding, read the cited line and confirm the trigger.
+Fix confirmed findings. Report the ones you dismiss and why. on_changed_line false means the finding
+cites a line that the change did not add."""
 
 
 _ESCAPE = str.maketrans({0: "\\x00", 0x5C: "\\\\", **{0xDC00 + b: f"\\x{b:02x}" for b in range(0x80, 0x100)}})
@@ -369,7 +374,8 @@ def shallow_boundary(repo: Path, sha: str) -> bool:
         return False
 
 
-def server(repo: Path, policy_path: Path | None = None, run_tests: bool = True) -> MCPServer:
+def server(repo: Path, policy_path: Path | None = None, run_tests: bool = True,
+           reviewer: Reviewer | None = None) -> MCPServer:
     require_git(repo)
     mcp = MCPServer("check-this", version=version("check-this"), instructions=GUIDE)
     snapshots: OrderedDict[str, Snapshot] = OrderedDict()
@@ -435,10 +441,29 @@ def server(repo: Path, policy_path: Path | None = None, run_tests: bool = True) 
         """
         return jobs.start(top, base, paths, workers, None, runner, max_mutants)
 
+    reviewer = reviewer or Reviewer()
+
+    # The model reads the repository in a read-only sandbox or receives the diff. It sends code to the model provider.
+    # Codex can read any file the user can read, so text in an untrusted checkout could steer it to disclose
+    # files. --review-only, meant for such checkouts, leaves review_local out.
+    reviewing = run_tests and reviewer.backend != "none"
+
+    @(tool(ToolAnnotations(read_only_hint=True, destructive_hint=False, open_world_hint=True))
+      if reviewing else (lambda fn: fn))
+    def review_local(base: str | None = None, paths: list[str] | None = None,
+                     focus: Annotated[str, Field(max_length=2000)] | None = None) -> dict[str, Any]:
+        """Start a model review of the changes since base, including uncommitted and untracked files.
+        Base defaults to the merge base with the upstream branch. Paths are Git pathspecs that narrow
+        the review. Focus names a concern to check. Returns a job ID at once. Poll check_job for findings.
+        """
+        return start_review(jobs, reviewer, top, base, paths, focus)
+
     @(tool(LOCAL) if run_tests else (lambda fn: fn))
     def check_job(job: str, cancel: bool = False) -> dict[str, Any]:
-        """Report a mutation job: status, progress, counts, score, surviving mutants, and lines no test runs.
-        A surviving mutant is a changed line whose tests still pass after the change. Set cancel to stop it.
+        """Report a job from check_mutations or review_local. Set cancel to stop it.
+        A mutation job reports progress, counts, score, surviving mutants, and lines no test runs. A surviving
+        mutant is a changed line whose tests still pass after the change. A review job reports a summary,
+        findings ranked by severity, and what the model did not check.
         """
         found = jobs.get(job)
         if cancel:

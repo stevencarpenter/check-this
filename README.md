@@ -66,13 +66,38 @@ A Git binary diff supplies metadata only. For local commits, the review tools ig
 ## Test local changes with mutation testing
 `check_mutations` checks whether the tests detect a change to the Python lines that a branch adds, before a push. It changes one operator, constant, or statement at a time on the lines added since the merge base with the upstream branch, including uncommitted and untracked files. Then it runs the tests that execute that line. A mutant that the tests do not detect survives. The tool skips test files, type annotations, and docstrings.
 
-The server registers `check_mutations` and `check_job` by default. Clients ask before each call, because the tool executes repository code. Use it only on your own changes. To review a checkout of changes from another author, start the server with `--review-only`, which leaves both tools out.
+The server registers `check_mutations` and `check_job` by default. Clients ask before each call, because the tool executes repository code. Use it only on your own changes. To review a checkout of changes from another author, start the server with `--review-only`, which leaves out both tools and `review_local`. Text in an untrusted checkout could direct Codex to read and report other files.
 
 1. Call `check_mutations`. Pass `base` to compare from another commit, and `paths` to narrow the files. It returns a job ID at once.
 2. Call `check_job` with that ID until `status` is not `running`.
 3. Add a test for each survivor that shows untested behavior. Some survivors are equivalent: the change cannot alter behavior.
 
 The tool runs the tests in temporary copies of the worktree, so it executes repository code. It uses `.venv/bin/python` when the repository has one, and pytest when the repository configures pytest. It runs each test once under coverage to map changed lines to tests. Install coverage in the test environment for that map. Without coverage, each mutant runs every test.
+
+## Review local changes with a model
+`review_local` asks a model to review the changes since the merge base with the upstream branch, including uncommitted and untracked files. It returns a summary, findings ranked by severity, and what the model did not check. Each finding has the file, line, category, confidence, explanation, and a suggested fix. `on_changed_line` is false when a finding cites a line that the change did not add. Model findings are advisory. Confirm each one at the cited line.
+
+1. Call `review_local`. Pass `base`, `paths`, or `focus` to narrow it. It returns a job ID at once.
+2. Call `check_job` with that ID until `status` is not `running`.
+
+The operator selects the backend when the server starts:
+
+| Option | Backend |
+| --- | --- |
+| `--reviewer codex` (default) | Runs `codex exec` in a read-only sandbox in the checkout. Codex reads the diff, callers, and tests itself, and it can run read-only commands to check a finding. It uses the model and account in the Codex configuration. |
+| `--reviewer openai` | Sends the diff with 25 lines of context to an OpenAI-compatible `/chat/completions` endpoint. Set `--reviewer-model`. `--reviewer-url` defaults to OpenRouter. `--reviewer-key-env` names the variable with the API key. It defaults to `OPENROUTER_API_KEY`, which is sent only to OpenRouter. For a local server, pass its URL, for example `http://localhost:11434/v1`. |
+| `--reviewer none` | Leaves out `review_local`. `--review-only` also leaves it out. |
+
+`--reviewer-model` and `--reviewer-effort` select the model and reasoning effort for either backend. Both backends send repository code to the model provider. The Codex read-only sandbox blocks writes but not reads, so Codex can read other files that your user account can read.
+
+To review before each push without an MCP host, add this to `.git/hooks/pre-push`:
+
+```sh
+#!/bin/sh
+exec uv run --locked --directory /path/to/check-this check-this --repo "$PWD" review-local
+```
+
+The hook reviews the current checkout against its upstream, including uncommitted changes. It does not read the refs that Git pushes, so push from the branch that is checked out. `review-local` prints the report and exits 1 when a finding is `major` or `critical`. Change the threshold with `--fail-on`. It exits 2 when the review fails, when the change is longer than the prompt limit, or when the model returns a finding that does not match the schema.
 
 ## Use check-this on this repository
 

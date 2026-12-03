@@ -52,7 +52,7 @@ class MutationTests(unittest.TestCase):
     def test_changed_lines_skip_tests_and_include_untracked_files(self):
         self.change("        self.assertTrue(is_adult(30))\n")
         (self.repo / "new.py").write_text("X = 1\nY = 2\n")
-        self.assertEqual(changed_lines(self.repo, self.base), {"calc.py": {3, 4, 5, 6}, "new.py": {1, 2, 3}})
+        self.assertEqual(changed_lines(self.repo, self.base), {"calc.py": {3, 4, 5, 6}, "new.py": {1, 2}})
 
     def test_weak_test_leaves_the_boundary_mutants_alive(self):
         self.change("        self.assertTrue(is_adult(30))\n")
@@ -92,5 +92,5 @@ class MutationToolTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(0.2)
         self.assertEqual(report["status"], "done", report)
         self.assertIn("GtE -> Gt", {s["mutation"] for s in report["survivors"]})
-        with self.assertRaisesRegex(Exception, "Unknown mutation job"):
+        with self.assertRaisesRegex(Exception, "Unknown job"):
             await mcp.call_tool("check_job", {"job": "missing"})

@@ -5,6 +5,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -15,11 +16,14 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from queue import Queue
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 
 HUNK = re.compile(r"^@@ -\S+ \+(\d+)(?:,(\d+))? @@", re.MULTILINE)
 TEST_FILE = re.compile(r"(^|/)(tests?/|test_[^/]*\.py$|[^/]*_test\.py$|conftest\.py$)")
 MAX_MUTANTS = 2000
+UNTRACKED_LIMIT = 2 * 1024 * 1024
+# Explicit prefixes keep the +++ b/ header under diff.noprefix and diff.mnemonicPrefix.
+DIFF_OPTIONS = ("--no-color", "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/")
 SURVIVOR_LIMIT = 200
 
 SWAP = {ast.Lt: ast.LtE, ast.LtE: ast.Lt, ast.Gt: ast.GtE, ast.GtE: ast.Gt, ast.Eq: ast.NotEq,
@@ -32,7 +36,8 @@ SKIPPED_FIELDS = {"annotation", "returns", "type_comment", "type_params"}
 
 
 def git(repo: Path, *args: str) -> str:
-    done = subprocess.run(["git", "-c", "core.quotePath=false", *args], cwd=repo, capture_output=True, text=True)
+    done = subprocess.run(["git", "-c", "core.quotePath=false", *args], cwd=repo, capture_output=True, text=True,
+                          errors="replace")
     if done.returncode:
         raise ValueError(f"git {args[0]} failed: {done.stderr.strip()[:400]}")
     return done.stdout
@@ -48,24 +53,63 @@ def default_base(repo: Path) -> str:
     raise ValueError("No upstream or origin default branch. Pass base.")
 
 
-def changed_lines(repo: Path, base: str, paths: list[str] | None = None) -> dict[str, set[int]]:
-    """Lines added since base in tracked Python files, including uncommitted changes, plus untracked files."""
-    spec = paths or ["*.py"]
-    diff = git(repo, "diff", "-U0", "--no-color", "--no-ext-diff", "--no-renames", "--diff-filter=AM", base, "--", *spec)
+def no_attributes(repo: Path) -> str:
+    """A Git option that reads attributes from the empty tree, so the change's .gitattributes cannot hide text."""
+    return f"--attr-source={git(repo, 'hash-object', '-t', 'tree', os.devnull).strip()}"
+
+
+def added_lines(repo: Path, base: str, paths: list[str] | None = None,
+                limit: int | None = UNTRACKED_LIMIT) -> dict[str, set[int]]:
+    """Lines added since base, including uncommitted changes, plus every line of each untracked text file."""
+    spec = paths or ["."]
+    diff = git(repo, no_attributes(repo), "diff", "-U0", *DIFF_OPTIONS, "--find-renames", "--diff-filter=AMR", base,
+               "--", *spec)
     changed: dict[str, set[int]] = {}
     for part in re.split(r"^diff --git ", diff, flags=re.MULTILINE)[1:]:
         match = re.search(r"^\+\+\+ b/(.+)$", part, re.MULTILINE)
         if not match:
             continue
-        lines = changed.setdefault(match[1], set())
+        lines = changed.setdefault(match[1].rstrip("\t"), set())
         for hunk in HUNK.finditer(part):
             start, count = int(hunk[1]), int(hunk[2] if hunk[2] is not None else 1)
             lines.update(range(start, start + count))
-    for name in git(repo, "ls-files", "--others", "--exclude-standard", "--", *spec).splitlines():
-        text = (repo / name).read_text(errors="replace")
-        changed[name] = set(range(1, text.count("\n") + 2))
-    return {name: lines for name, lines in changed.items()
-            if name.endswith(".py") and lines and not TEST_FILE.search(name)}
+    for name in untracked(repo, spec):
+        text = read_regular(repo / name, limit)
+        if text is not None:
+            changed[name] = set(range(1, len(text.splitlines()) + 1))
+    return {name: lines for name, lines in changed.items() if lines}
+
+
+def untracked(repo: Path, spec: list[str]) -> list[str]:
+    """Untracked paths. NUL separators keep a newline or Unicode line separator inside one name."""
+    names = git(repo, "ls-files", "-z", "--others", "--exclude-standard", "--", *spec).split("\0")
+    return [name for name in names if name and not os.path.isabs(name) and ".." not in Path(name).parts]
+
+
+def read_regular(path: Path, limit: int | None) -> str | None:
+    """The text of a regular file up to limit bytes. None for a symlink, another file type, a larger file, or binary data."""
+    try:
+        # O_NOFOLLOW and fstat check the file that is read, so a swap to a symlink after a check cannot redirect it.
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return None
+    with os.fdopen(descriptor, "rb") as handle:
+        info = os.fstat(handle.fileno())
+        if not stat.S_ISREG(info.st_mode) or (limit is not None and info.st_size > limit):
+            return None
+        data = handle.read()
+    if b"\0" in data:
+        return None
+    try:
+        return data.decode()
+    except UnicodeDecodeError:
+        return None
+
+
+def changed_lines(repo: Path, base: str, paths: list[str] | None = None) -> dict[str, set[int]]:
+    """Added lines in Python files that are not tests."""
+    return {name: lines for name, lines in added_lines(repo, base, paths or ["*.py"], None).items()
+            if name.endswith(".py") and not TEST_FILE.search(name)}
 
 
 @dataclass
@@ -239,6 +283,7 @@ class Job:
     id: str
     repo: Path
     base: str
+    kind: str = "mutation"
     status: str = "starting"
     phase: str = ""
     total: int = 0
@@ -263,7 +308,7 @@ class Job:
                 if result["line"] not in lines:
                     lines.append(result["line"])
         report: dict[str, Any] = {
-            "job": self.id, "status": self.status, "phase": self.phase, "base": self.base,
+            "job": self.id, "kind": self.kind, "status": self.status, "phase": self.phase, "base": self.base,
             "progress": f"{self.done}/{self.total}", "seconds": round(time.time() - self.started),
             "counts": counts,
             "score": round(killed / covered, 3) if covered else None,
@@ -409,28 +454,41 @@ def map_tests(runner: Runner, copies: list[Path], tests: list[str], changed: dic
 
 
 class Jobs:
-    """Mutation jobs that run in background threads of the MCP server."""
+    """Mutation and review jobs that run in background threads of the MCP server."""
 
     def __init__(self) -> None:
-        self.jobs: dict[str, Job] = {}
+        self.jobs: dict[str, Any] = {}
         self.lock = threading.Lock()
+
+    def launch(self, job: Any, target: Callable[..., None], *args: Any) -> None:
+        """Run target(job, *args) in a thread. Allow one running job of each kind for each repository."""
+        with self.lock:
+            if any(other.status == "running" and other.repo == job.repo and other.kind == job.kind
+                   for other in self.jobs.values()):
+                raise ValueError(f"A {job.kind} job is already running for this repository. Check or cancel it.")
+            self.jobs[job.id] = job
+        threading.Thread(target=target, args=(job, *args), daemon=True).start()
 
     def start(self, repo: Path, base: str | None, paths: list[str] | None, workers: int | None,
               python: str | None, runner: str | None, max_mutants: int) -> dict[str, Any]:
-        with self.lock:
-            if any(job.status in ("starting", "running") and job.repo == repo for job in self.jobs.values()):
-                raise ValueError("A mutation job is already running for this repository. Check or cancel it.")
-            resolved = git(repo, "rev-parse", "--verify", f"{base}^{{commit}}").strip() if base else default_base(repo)
-            job = Job(uuid.uuid4().hex[:12], repo, resolved, status="running")
-            self.jobs[job.id] = job
+        resolved = resolve_base(repo, base)
         test_runner = Runner.detect(repo, python, runner)
         count = workers or max(1, min(16, (os.cpu_count() or 2) - 2))
-        threading.Thread(target=run_job, args=(job, paths, count, test_runner, max_mutants), daemon=True).start()
+        job = Job(new_id(), repo, resolved, status="running")
+        self.launch(job, run_job, paths, count, test_runner, max_mutants)
         return {"job": job.id, "base": resolved, "runner": test_runner.kind, "python": test_runner.python,
                 "workers": count}
 
-    def get(self, job_id: str) -> Job:
+    def get(self, job_id: str) -> Any:
         with self.lock:
             if job_id not in self.jobs:
-                raise ValueError("Unknown mutation job.")
+                raise ValueError("Unknown job.")
             return self.jobs[job_id]
+
+
+def new_id() -> str:
+    return uuid.uuid4().hex[:12]
+
+
+def resolve_base(repo: Path, base: str | None) -> str:
+    return git(repo, "rev-parse", "--verify", f"{base}^{{commit}}").strip() if base else default_base(repo)
