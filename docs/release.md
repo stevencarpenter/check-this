@@ -22,7 +22,7 @@ Serialize measurement and approval work per PR. Trigger a new attempt on changes
      --name "$CHECK_NAME"
    ```
 
-2. Build the test merge and run the service checks against the deployable artifact. Retain the artifact, JUnit XML, Cobertura XML, and any additional integer metrics under that immutable run. Capture the actual runner exit code, including on failure, and its completion time. Recover the files by run identity in the trusted publisher. For example, a critical journey suite can produce `{"critical_journey_failures": 0}`. Set that value from the executed suite.
+2. Build the test merge and run the service checks against the deployable artifact. Retain the artifact, JUnit XML, Cobertura XML, and any additional integer metrics under that immutable run. Capture the actual runner exit code, including on failure, and its completion time. Recover the files by run identity in the trusted publisher. For example, a critical journey suite can produce `{"critical_journey_failures": 0}`. Set that value from the executed suite. The collector counts passed tests from JUnit testcase elements only. pytest 9 counts each unittest subtest in the suite totals but writes one testcase per test. The collector accepts suite failure, error, and skip totals above the testcases, up to the number of tests the suite declares beyond its testcases, and reports the larger totals, so a failing subtest blocks.
 
 3. Publish the result under the dedicated App identity. The checkout must contain the tested merge and its base and head parents in that order. The publisher recomputes testcase counts, validates coverage totals against individual source lines, and records SHA-256 digests.
 

@@ -3,6 +3,7 @@ import contextlib
 import hashlib
 import io
 import json
+import random
 import subprocess
 import tempfile
 import tracemalloc
@@ -69,7 +70,14 @@ class MetricsTests(unittest.TestCase):
 
     def test_junit_inconsistencies(self):
         for invalid in (
-            '<testsuite tests="2"><testcase name="only"/></testsuite>',
+            '<testsuite tests="0"><testcase name="only"/></testsuite>',
+            # Extra failures need tests that the suite declares beyond its testcases.
+            '<testsuite tests="1" failures="1"><testcase name="only"/></testsuite>',
+            # Failures and errors together cannot use more than the declared surplus.
+            '<testsuite tests="2" failures="1" errors="1"><testcase name="only"/></testsuite>',
+            # Without a declared tests total there is no surplus for extra failures.
+            '<testsuite failures="1"><testcase name="only"/></testsuite>',
+            '<testsuite failures="0"><testcase name="bad"><failure/></testcase></testsuite>',
             '<testsuite errors="0"><testcase name="broken"><error/></testcase></testsuite>',
             '<testsuite><testcase name="retry"><flakyFailure/></testcase></testsuite>',
             '<testsuite><testcase name="x" status="notrun"/></testsuite>',
@@ -150,7 +158,7 @@ class MetricsTests(unittest.TestCase):
 
     def test_deeply_nested_report_is_rejected(self):
         depth = metrics.MAX_XML_DEPTH + 1
-        self.junit.write_text("<a>" * depth + "</a>" * depth)
+        self.junit.write_text("<testsuite><system-out>" + "<a>" * depth + "</a>" * depth + "</system-out></testsuite>")
         with self.assertRaisesRegex(ValueError, "deeper than 64"):
             metrics.collect(self.junit, self.cover)
 
@@ -160,10 +168,10 @@ class MetricsTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "more than 3 XML elements"):
                 metrics.collect(self.junit, self.cover)
         with patch.object(metrics, "MAX_XML_ELEMENTS", 4):
-            self.assertEqual(metrics._report(self.junit.read_bytes(), self.junit).tag, "testsuite")
+            self.assertEqual(metrics._junit(self.junit.read_bytes(), self.junit)["tests"], 3)
 
     def test_nested_report_is_rejected_before_a_tree_is_built(self):
-        data = b"<a>" * 7_000_000
+        data = b"<testsuite><system-out>" + b"<a>" * 7_000_000
         self.assertGreater(len(data), 20_000_000)
         self.junit.write_bytes(data)
         tracemalloc.start()
@@ -173,7 +181,7 @@ class MetricsTests(unittest.TestCase):
             peak = tracemalloc.get_traced_memory()[1]
         finally:
             tracemalloc.stop()
-        # Reading the file costs about its size. ElementTree would need several hundred bytes per element.
+        # Reading the file costs about its size. The streaming parser builds no tree.
         self.assertLess(peak, len(data) * 3)
 
     def test_cobertura_inconsistencies(self):
@@ -194,11 +202,83 @@ class MetricsTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     metrics.collect(self.junit, self.cover)
 
-    def test_parser_rejects_a_declaration_left_by_the_prolog_scan(self):
-        subset = b'<!DOCTYPE coverage SYSTEM "c.dtd" [<!ENTITY n "2">]><coverage lines-covered="&n;"/>'
-        with patch.object(metrics, "_without_doctype", side_effect=lambda data, root: data):
-            with self.assertRaisesRegex(ValueError, "omit XML DTDs"):
-                metrics._report(subset, self.cover, "coverage")
+    def test_pytest_9_subtest_reports(self):
+        # Reduced from pytest 9.2.0 --junitxml with unittest subTest. Suite totals count each subtest,
+        # and each test has one testcase. A failing subtest adds a failure element to its testcase.
+        passing = """<?xml version="1.0" encoding="utf-8"?><testsuites name="pytest tests"><testsuite name="pytest"
+errors="0" failures="0" skipped="0" tests="5" time="0.013"><testcase classname="test_pass.T" name="test_pass"
+time="0.003" /><testcase classname="test_pass.T" name="test_plain" time="0.000" /></testsuite></testsuites>"""
+        mixed = """<?xml version="1.0" encoding="utf-8"?><testsuites name="pytest tests"><testsuite name="pytest"
+errors="0" failures="1" skipped="1" tests="11" time="0.025"><testcase classname="test_sub.T" name="test_fail"
+time="0.013"><failure message="AssertionError: 1 == 1">test_sub.py:12: AssertionError</failure></testcase>
+<testcase classname="test_sub.T" name="test_pass" time="0.001" /><testcase classname="test_sub.T" name="test_plain"
+time="0.000" /><testcase classname="test_sub.T" name="test_skip_sub" time="0.001"><skipped type="pytest.skip"
+message="nope">test_sub.py:17: nope</skipped></testcase></testsuite></testsuites>"""
+        two = """<?xml version="1.0" encoding="utf-8"?><testsuites name="pytest tests"><testsuite name="pytest"
+errors="0" failures="2" skipped="0" tests="9" time="0.146"><testcase classname="test_two.T" name="test_two_fail"
+time="0.121"><failure message="AssertionError: 1 != 0">test_two.py:7: AssertionError</failure><failure
+message="AssertionError: 2 != 0">test_two.py:7: AssertionError</failure></testcase><testcase
+classname="test_pass.T" name="test_pass" time="0.001" /><testcase classname="test_pass.T" name="test_plain"
+time="0.000" /></testsuite></testsuites>"""
+        # One test skips two subtests. Another skips one subtest and fails another, so its testcase
+        # holds both a skipped and a failure element.
+        skips = """<?xml version="1.0" encoding="utf-8"?><testsuites name="pytest tests"><testsuite name="pytest"
+errors="0" failures="1" skipped="3" tests="7" time="0.022"><testcase classname="test_skipsub.T" name="test_skip_and_fail"
+time="0.012"><skipped type="pytest.skip" message="skipped subtest">test_skipsub.py:10: skipped subtest</skipped><failure
+message="AssertionError: 1 != 0">test_skipsub.py:15: AssertionError</failure></testcase><testcase
+classname="test_skipsub.T" name="test_two_skipped" time="0.001"><skipped type="pytest.skip" message="skipped subtest">
+test_skipsub.py:4: skipped subtest</skipped><skipped type="pytest.skip" message="skipped subtest">test_skipsub.py:4:
+skipped subtest</skipped></testcase></testsuite></testsuites>"""
+        for report, expected in ((passing, (2, 0, 0)), (mixed, (2, 1, 1)), (two, (2, 2, 0)), (skips, (0, 1, 3))):
+            with self.subTest(report=report[-120:]):
+                self.junit.write_text(report)
+                found = metrics.collect(self.junit, self.cover)
+                # Passed tests never exceed the testcases, and a failing subtest still counts as failed.
+                self.assertEqual((found["tests_passed"], found["tests_failed"], found["tests_skipped"]), expected)
+
+    def test_one_extra_skip_beside_a_disabled_test(self):
+        # skipped="3" counts the skipped testcase, the disabled testcase, and one skipped subtest.
+        self.junit.write_text('<testsuite tests="5" skipped="3" disabled="1"><testcase name="a"/>'
+                              '<testcase name="b" status="disabled"/><testcase name="c"><skipped/></testcase></testsuite>')
+        found = metrics.collect(self.junit, self.cover)
+        self.assertEqual((found["tests_passed"], found["tests_failed"], found["tests_skipped"]), (1, 0, 3))
+
+    def test_most_severe_testcase_result_decides(self):
+        for elements, expected in (("<skipped/><failure/>", (0, 1, 0)), ("<failure/><skipped/>", (0, 1, 0)),
+                                   ("<error/><skipped/>", (0, 1, 0)), ("<skipped/><skipped/>", (0, 0, 1))):
+            with self.subTest(elements=elements):
+                self.junit.write_text(f'<testsuite><testcase name="x">{elements}</testcase></testsuite>')
+                found = metrics.collect(self.junit, self.cover)
+                self.assertEqual((found["tests_passed"], found["tests_failed"], found["tests_skipped"]), expected)
+
+    def test_coverage_memory_at_the_report_limit(self):
+        # Shuffled line numbers force the sort, which is the costliest case.
+        numbers = list(range(1, 1_200_001))
+        random.Random(7).shuffle(numbers)
+        head = f'<coverage lines-valid="{len(numbers)}" lines-covered="{len(numbers)}"><packages><package><classes>'
+        body = "".join(f'<line number="{n}" hits="1"/>' for n in numbers)
+        data = (head + '<class filename="a.py"><lines>' + body + "</lines></class></classes></package></packages></coverage>")
+        del numbers, body
+        self.cover.write_bytes(data.encode()[:metrics.REPORT_LIMIT])
+        del data
+        size = self.cover.stat().st_size
+        self.assertGreater(size, metrics.REPORT_LIMIT - 64)
+        # A report cut at the limit is invalid XML, so measure the largest valid prefix of whole lines.
+        text = self.cover.read_bytes()
+        text = text[:text.rindex(b"/>") + 2] + b"</lines></class></classes></package></packages></coverage>"
+        count = text.count(b"<line ")
+        text = text.replace(f'lines-valid="1200000" lines-covered="1200000"'.encode(),
+                            f'lines-valid="{count}" lines-covered="{count}"'.encode(), 1)
+        self.cover.write_bytes(text)
+        del text
+        tracemalloc.start()
+        try:
+            self.assertEqual(metrics._coverage(self.cover.read_bytes(), self.cover), 10000)
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        # About 100 MiB at this limit. ElementTree needed several hundred bytes per element, over 350 MiB.
+        self.assertLess(peak, 4 * metrics.REPORT_LIMIT)
 
     def test_extra_metrics_reject_ambiguous_values(self):
         extra = self.root / "extra.json"

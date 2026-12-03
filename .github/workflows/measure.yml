@@ -1,6 +1,10 @@
 name: Measure check-this
 # Runs the candidate's tests without credentials. The release gate workflow publishes the result.
 on: pull_request
+# A newer push supersedes the measurement. The release gate skips a cancelled run.
+concurrency:
+  group: measure-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
 permissions:
   contents: read
 jobs:

@@ -1,9 +1,13 @@
 [project]
 name = "check-this"
-version = "0.3.0"
+version = "0.4.0"
 description = "Code review tools and a measured release policy for GitHub pull requests"
 readme = "README.md"
 requires-python = ">=3.14"
+classifiers = [
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
+]
 dependencies = ["mcp>=2.3.0,<3", "pydantic>=2.14.4,<3"]
 
 [project.scripts]
