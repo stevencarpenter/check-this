@@ -14,14 +14,17 @@ dependencies = ["mcp>=2.3.0,<3", "pydantic>=2.14.4,<3"]
 check-this = "check_this:main"
 
 [build-system]
-requires = ["uv_build==0.13.10"]
+requires = ["uv_build>=0.13.12,<0.14"]
 build-backend = "uv_build"
+
+[tool.uv]
+required-version = ">=0.13.12,<0.14"
 
 [tool.uv.build-backend]
 source-include = ["docs/**", "examples/**", "tests/*.py", "tests/evaluation.xml", "uv.lock"]
 
 [dependency-groups]
 measure = [
-    "coverage>=7,<8",
-    "pytest>=9.2",
+    "coverage>=7.18,<8",
+    "pytest>=9.2,<10",
 ]

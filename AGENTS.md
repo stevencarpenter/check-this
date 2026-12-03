@@ -41,6 +41,6 @@ The `begin`, `publish`, `enforce`, and `approve` commands, and the `approve_pr` 
 - `.github/check-this/policy.json` requires at least 63 passing tests, zero skipped tests, and at least 85% line coverage. A PR that deletes or skips tests, or adds untested code, can fail the gate.
 - `release-gate.yml` runs from the default branch with App credentials. It must never run code from the candidate checkout (`merge`), and it must never call `approve`.
 - Open PRs from a branch in this repository. The release gate skips PRs from forks, so a fork PR gets no `check-this/release` status.
-- Pin each GitHub Action to a commit SHA with a version comment. Keep the uv version (`0.13.10`) the same in the three workflows and in `uv_build` in `pyproject.toml`.
+- Pin each GitHub Action to a commit SHA with a version comment. Keep the uv version (`0.13.12`) the same in the three `setup-uv` steps, and inside the `required-version` and `uv_build` ranges in `pyproject.toml`. Dependabot proposes monthly grouped updates for uv packages and Actions.
 - `README.md` states the server limits: four retained snapshots, 8 MiB per snapshot, and a 16,000-character page in `review_source`, where a longer line continues on the next page. Update `README.md` when you change `LIMIT`, `PAGE`, or the snapshot count in `src/check_this/__init__.py`.
 - Do not put `tests/evaluation.xml` in a host model's context during an evaluation. It holds the expected answers.
