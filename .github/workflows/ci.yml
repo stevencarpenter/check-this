@@ -1,5 +1,13 @@
 name: Verify check-this
-on: [push, pull_request]
+# A PR runs this once, from pull_request. Measure check-this already runs the tests and builds the wheel
+# on Python 3.15 for the tested merge, so a PR verifies only Python 3.14 here. main runs both versions.
+on:
+  push:
+    branches: [main]
+  pull_request:
+concurrency:
+  group: verify-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 permissions:
   contents: read
 jobs:
@@ -7,7 +15,7 @@ jobs:
     runs-on: ubuntu-26.04
     strategy:
       matrix:
-        python: ["3.14", "3.15"]
+        python: ${{ fromJSON(github.event_name == 'pull_request' && '["3.14"]' || '["3.14", "3.15"]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
