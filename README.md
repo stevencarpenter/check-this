@@ -104,8 +104,7 @@ The hook reviews the current checkout against its upstream, including uncommitte
 This repository runs its own tools.
 
 - `.mcp.json` starts the review server from this checkout for MCP hosts that read project configuration, such as Claude Code.
-- `Measure check-this` runs the tests on each PR's tested merge without credentials. It uploads JUnit and Cobertura reports and the wheel. Measurement pins pytest below 9 until the default branch has a collector that accepts pytest 9 reports, because the gate runs the collector from the default branch.
-- `check-this release gate` runs from the default branch after each measurement. It installs check-this from the default branch, then runs `begin`, `publish`, and `enforce` with the policy in `.github/check-this/policy.json`. It sets `check-this/release` on the PR head and on the tested merge. The exit status and completion time come from GitHub's record of the measurement run. A PR controls its own measurement workflow, tests, and uploaded reports, so the gate does not run `approve`. Human review of each PR stays required.
+- `Measure check-this` runs the tests on each PR's tested merge without credentials. It uploads JUnit and Cobertura reports and the wheel.- `check-this release gate` runs from the default branch after each measurement. It installs check-this from the default branch, then runs `begin`, `publish`, and `enforce` with the policy in `.github/check-this/policy.json`. It sets `check-this/release` on the PR head and on the tested merge. The exit status and completion time come from GitHub's record of the measurement run. A PR controls its own measurement workflow, tests, and uploaded reports, so the gate does not run `approve`. Human review of each PR stays required.
 
 The release gate stays off until the repository has these settings:
 
